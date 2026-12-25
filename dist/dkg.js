@@ -25,6 +25,8 @@ function exact(o, required, optional = []) {
     return required.every((k) => keys.includes(k)) && keys.every((k) => required.includes(k) || optional.includes(k));
 }
 const isProof = (p) => exact(p, ["c", "z"]) && h64(p.c) && h64(p.z);
+const isConfirm = (r) => exact(r, ["sig"]) && isProof(r.sig);
+const isComplaint = (c) => exact(c, ["by", "against", "k", "proof"]) && h64(c.k) && isProof(c.proof);
 function shape(id, kg) {
     need(typeof id === "string" && id.length > 0 && !id.includes("|"), "선거 id 에 | 를 쓸 수 없습니다");
     need(exact(kg, ["mode", "t", "n", "ceremony", "keys", "deals", "confirms"], ["complaints"]) && kg.mode === "threshold", "키 생성 기록의 형식");
@@ -127,18 +129,20 @@ function load(id, kg) {
     kg.confirms.forEach((rec, j) => {
         if (rec === null || rec === undefined)
             return;
-        need(exact(rec, ["sig"]) && isProof(rec.sig), `위원 ${j}: 확인 기록의 형식`);
+        need(isConfirm(rec), `위원 ${j}: 확인 기록의 형식`);
         need(S.verifyKnow("dkg-confirm", te.encode(confirmCtx(s, r2, j)), E[j], parseProof(rec.sig)), `위원 ${j}: 확인 서명`);
     });
     const seen = new Set();
     const verdicts = complaints.map((c) => {
-        need(exact(c, ["by", "against", "k", "proof"]) && h64(c.k) && isProof(c.proof), "불만 기록의 형식");
+        need(isComplaint(c), "불만 기록의 형식");
         const { by, against } = c;
         need(idx.includes(by) && idx.includes(against) && by !== against && !seen.has(`${by}>${against}`), "불만 기록의 위원 번호");
         seen.add(`${by}>${against}`);
         // k = (against 의 통신 키)^(by 의 비밀키) 임을 증명: log_g E_by = log_{E_against} k
         const k = parseP(c.k);
         need(!G.eq(k, G.id) && S.verifyEq("dkg-complaint", te.encode(complaintCtx(s, r2, by, against)), G.g, E[against], E[by], k, parseProof(c.proof)), `위원 ${by} 의 불만: 공유 비밀 증명`);
+        // 확인과 불만은 한 위원이 둘 중 하나만 낸다. 그래서 n 명이 모두 확인한 의식은 뒤집을 수 없다 (9.7절).
+        need(kg.confirms[by] === null || kg.confirms[by] === undefined, `위원 ${by}: 확인한 위원은 불만을 낼 수 없습니다`);
         const share = open(k, shareInfo(s, r1, against, by), kg.deals[against].shares[by]);
         const valid = share !== null && S.verifyDealt(out.C[against], BigInt(by + 1), share);
         return { by, against, atFault: valid ? by : against };
@@ -185,7 +189,14 @@ function coefficients(s, r1, seed) {
     need(a[0] !== 0n, "비밀을 다시 만드세요");
     return a;
 }
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// 기록의 비교는 서명·해시에 들어가는 문자열로 한다. JSON 객체의 항목 순서는 저장소(예: PostgreSQL jsonb)를 거치며
+// 바뀔 수 있으므로, 직렬화한 글자를 그대로 견주면 같은 기록을 다르다고 하게 된다.
+const sameProof = (a, b) => a.c === b.c && a.z === b.z;
+const sameKey = (a, b, i) => keyLine(a, i) === keyLine(b, i);
+const sameDeal = (s, a, b, i) => dealBody(a, s, i) === dealBody(b, s, i) && sameProof(a.sig, b.sig);
+const sameConfirm = (a, b) => isConfirm(a) && isConfirm(b) && sameProof(a.sig, b.sig);
+const sameComplaint = (a, b) => isComplaint(a) && isComplaint(b) && a.by === b.by && a.against === b.against && a.k === b.k && sameProof(a.proof, b.proof);
+const filled = (x) => x !== null && x !== undefined;
 const slot = (s, i) => need(Number.isInteger(i) && i >= 0 && i < s.n, "위원 번호");
 /** [개표 위원의 기기] 선거마다 하나씩 간직할 32바이트 비밀. 이것만 있으면 나머지는 공개 기록에서 다시 계산된다. */
 export const dkgNewSecret = () => hex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
@@ -203,7 +214,7 @@ export function dkgRound2(id, kg, index, secret) {
     const st = load(id, kg), seed = unhex(secret, 32);
     slot(st, index);
     need(st.r1, "통신 키가 아직 다 모이지 않았습니다");
-    need(same(kg.keys[index], dkgRound1(id, kg, index, secret)), "기록의 통신 키가 내 것이 아닙니다");
+    need(sameKey(kg.keys[index], dkgRound1(id, kg, index, secret), index), "기록의 통신 키가 내 것이 아닙니다");
     const e = commKey(st, seed), a = coefficients(st, st.r1, seed);
     const rec = {
         commitments: S.polyCommit(a).map(hexP),
@@ -214,6 +225,8 @@ export function dkgRound2(id, kg, index, secret) {
     rec.sig = sign("dkg-deal", dealCtx(st, st.r1, index, sha256hex(dealBody({ ...rec, sig: rec.pok }, st, index))), seed, e);
     return rec;
 }
+/** 통신 키가 다 모인 기록에서 내가 올렸어야 할 분배 (지금 기록에 무엇이 올라와 있든 같다). */
+const ownDeal = (id, kg, index, secret) => dkgRound2(id, { ...kg, deals: kg.deals.map(() => null), confirms: kg.confirms.map(() => null), complaints: undefined }, index, secret);
 /** 다른 위원이 내게 준 몫을 풀어 커밋과 견준다. 틀린 몫은 null. */
 function received(st, kg, index, e) {
     return st.E.map((ed, d) => {
@@ -227,8 +240,8 @@ function mine(id, kg, index, secret) {
     const st = load(id, kg), seed = unhex(secret, 32);
     slot(st, index);
     need(st.r2, "분배가 아직 다 모이지 않았습니다");
-    need(same(kg.keys[index], dkgRound1(id, kg, index, secret)), "기록의 통신 키가 내 것이 아닙니다");
-    need(same(kg.deals[index], dkgRound2(id, { ...kg, deals: kg.deals.map(() => null), confirms: kg.confirms.map(() => null), complaints: undefined }, index, secret)), "기록의 분배가 내가 만든 것과 다릅니다");
+    need(sameKey(kg.keys[index], dkgRound1(id, kg, index, secret), index), "기록의 통신 키가 내 것이 아닙니다");
+    need(sameDeal(st, kg.deals[index], ownDeal(id, kg, index, secret), index), "기록의 분배가 내가 만든 것과 다릅니다");
     const e = commKey(st, seed);
     return { st, seed, e, got: received(st, kg, index, e) };
 }
@@ -255,7 +268,7 @@ export function dkgRound3(id, kg, index, secret) {
 export function dkgSecretShare(id, kg, index, secret) {
     const key = thresholdKey(id, kg);
     const { st, seed, got } = mine(id, kg, index, secret);
-    need(same(kg.confirms[index], { sig: sign("dkg-confirm", confirmCtx(st, st.r2, index), seed, commKey(st, seed)) }), "기록의 확인이 내가 만든 것과 다릅니다");
+    need(sameConfirm(kg.confirms[index], { sig: sign("dkg-confirm", confirmCtx(st, st.r2, index), seed, commKey(st, seed)) }), "기록의 확인이 내가 만든 것과 다릅니다");
     let x = S.polyEval(coefficients(st, st.r1, seed), BigInt(index + 1));
     got.forEach((g, d) => {
         if (d === index)
@@ -269,6 +282,10 @@ export function dkgSecretShare(id, kg, index, secret) {
 /** [개표 위원의 기기] 지금 내가 올릴 기록이 있으면 만들어 준다. 앱을 열 때마다 불러도 된다 (같은 기록에서는 같은 결과). */
 export function dkgStep(id, kg, index, secret) {
     const st = dkgStatus(id, kg);
+    // 내 자리에 내 비밀로 만든 것이 아닌 기록이 있으면 기다려도 소용이 없다: 번호가 틀렸거나, 비밀이 다르거나, 누가 자리를 차지했다.
+    const key = kg.keys[index], deal = kg.deals[index];
+    need(!filled(key) || sameKey(key, dkgRound1(id, kg, index, secret), index), `위원 ${index} 자리의 통신 키는 이 비밀로 만든 것이 아닙니다: 다른 사람이 이 자리를 채웠거나, 위원 번호 또는 비밀이 다릅니다`);
+    need(!filled(deal) || sameDeal(shape(id, kg), deal, ownDeal(id, kg, index, secret), index), `위원 ${index} 자리의 분배는 이 비밀로 만든 것이 아닙니다: 다른 사람이 이 자리를 채웠거나, 위원 번호 또는 비밀이 다릅니다`);
     if (st.stage === "aborted")
         return { action: "aborted", verdicts: st.verdicts };
     if (!kg.keys[index])
@@ -293,7 +310,7 @@ export function dkgAccept(id, kg, m) {
     const s = shape(id, kg);
     const next = { ...kg, keys: [...kg.keys], deals: [...kg.deals], confirms: [...kg.confirms], ...(kg.complaints ? { complaints: [...kg.complaints] } : {}) };
     if (m.kind === "complaint") {
-        if ((kg.complaints ?? []).some((c) => same(c, m.record)))
+        if ((kg.complaints ?? []).some((c) => sameComplaint(c, m.record)))
             return next;
         next.complaints = [...(kg.complaints ?? []), m.record];
     }
@@ -301,9 +318,14 @@ export function dkgAccept(id, kg, m) {
         slot(s, m.trustee);
         const part = (m.kind === "key" ? next.keys : m.kind === "deal" ? next.deals : m.kind === "confirm" ? next.confirms : null);
         need(part, "기록의 종류");
-        need(part[m.trustee] === null || part[m.trustee] === undefined || same(part[m.trustee], m.record), "이미 다른 기록이 올라온 자리입니다");
         need(m.record !== null && m.record !== undefined, "빈 기록");
-        part[m.trustee] = m.record;
+        const old = part[m.trustee], i = m.trustee;
+        if (filled(old)) {
+            const again = m.kind === "key" ? sameKey(old, m.record, i) : m.kind === "deal" ? sameDeal(s, old, m.record, i) : sameConfirm(old, m.record);
+            need(again, "이미 다른 기록이 올라온 자리입니다"); // 같은 기록을 다시 올린 것이면 먼저 받은 것을 그대로 둔다
+        }
+        else
+            part[m.trustee] = m.record;
     }
     load(id, next);
     return next;

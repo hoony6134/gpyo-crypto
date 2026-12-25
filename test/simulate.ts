@@ -8,11 +8,12 @@ import { dkgAccept, dkgNew, dkgNewSecret, dkgStep, type KeygenJson } from "../sr
  * 키 생성 의식을 처음부터 끝까지 돌린다: 위원마다 "올릴 것이 있으면 올린다"를 되풀이하고, 투표함 역할은 dkgAccept 가 한다.
  * order 는 한 바퀴 안에서 위원이 움직이는 순서 (며칠에 걸쳐 제각각 접속하는 것을 흉내 낸다).
  */
-export function ceremony(id: string, t: number, n: number, o: { name?: string; secrets?: string[]; order?: number[] } = {}): { keygen: KeygenJson; secrets: string[] } {
+export function ceremony(id: string, t: number, n: number, o: { name?: string; secrets?: string[]; order?: number[]; noConfirm?: number[] } = {}): { keygen: KeygenJson; secrets: string[] } {
   const secrets = o.secrets ?? Array.from({ length: n }, dkgNewSecret);
   let kg = dkgNew(t, n, o.name ?? "1");
   for (let round = 0; round < 3; round++) for (const i of o.order ?? secrets.map((_, i) => i)) {
     const step = dkgStep(id, kg, i, secrets[i]);
+    if (step.action === "confirm" && o.noConfirm?.includes(i)) continue; // 확인을 올리지 않는 위원
     if (step.action === "key" || step.action === "deal" || step.action === "confirm") kg = dkgAccept(id, kg, { kind: step.action, trustee: i, record: step.record } as Parameters<typeof dkgAccept>[2]);
     else if (step.action !== "wait" && step.action !== "done") throw new Error("의식이 중단됨: " + JSON.stringify(step));
   }

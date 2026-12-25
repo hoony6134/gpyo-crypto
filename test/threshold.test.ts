@@ -10,7 +10,7 @@ import { blindConfirm, coefficients, complaint, dealWithBadShare, resignDeal } f
 import { ristretto as G } from "../src/group.ts";
 import { scheme } from "../src/scheme.ts";
 import {
-  aggregateBoard, aggregateTrusted, assembleTally, ballotBase, castVote, checkBallot, checkPartial, checkTallyTrustees, decCtx, decryptionsRequired,
+  aggregateBoard, aggregateTrusted, assembleTally, ballotBase, boardHead, castVote, checkBallot, checkPartial, checkTallyTrustees, decCtx, decryptionsRequired,
   dkgAccept, dkgNew, dkgNewSecret, dkgRound1, dkgRound2, dkgRound3, dkgSecretShare, dkgStatus, dkgStep, electionKey, electionPublicKey, genesis, genesisOf,
   keyMode, keyTag, newToken, parseBallot, partialDecrypt, tallyFromAggregate, thresholdKey, transcriptHash, trusteeDecrypt, trusteeVerificationKeys, verifyBoard,
   type BoardJson, type ElectionJson, type KeygenJson,
@@ -22,6 +22,7 @@ const hexP = (p: { toBytes(): Uint8Array }) => Buffer.from(p.toBytes()).toString
 const subsets = (n: number, size: number): number[][] =>
   size === 0 ? [[]] : n < size ? [] : [...subsets(n - 1, size), ...subsets(n - 1, size - 1).map((s) => [...s, n - 1])];
 const el = (id: string, keygen: KeygenJson) => ({ id, keygen } as ElectionJson);
+const ds = (rows: { d: string }[][]) => rows.map((r) => r.map((x) => x.d));
 const shuffled = (n: number) => Array.from({ length: n }, (_, i) => i).sort(() => Math.random() - 0.5);
 
 test("키 생성 의식: 여러 (t, n) 에서 끝까지 가고, 공개키·검증 키·복호화 몫이 서로 맞는다", () => {
@@ -175,7 +176,8 @@ test("틀린 몫: 받은 위원이 불만을 내고, 누구나 보낸 위원의 
 });
 
 test("거짓 불만: 맞는 몫을 받고 불만을 내면 불만을 낸 위원의 잘못으로 판정된다 (의식은 역시 무효)", () => {
-  const id = "dkg-false", { keygen: kg, secrets } = ceremony(id, 2, 3);
+  const id = "dkg-false", { keygen: kg, secrets } = ceremony(id, 2, 3, { noConfirm: [0] });
+  assert.deepEqual(dkgStatus(id, kg), { stage: "confirms", waiting: [0], verdicts: [] });
   const c = complaint(id, kg, 0, 2, secrets[0]);
   const aborted = dkgAccept(id, kg, { kind: "complaint", record: c });
   assert.deepEqual(dkgStatus(id, aborted), { stage: "aborted", waiting: [], verdicts: [{ by: 0, against: 2, atFault: 0 }] });
@@ -183,8 +185,127 @@ test("거짓 불만: 맞는 몫을 받고 불만을 내면 불만을 낸 위원�
   assert.throws(() => dkgSecretShare(id, aborted, 1, secrets[1]), /불만 제기로 중단/);
   assert.deepEqual(dkgAccept(id, aborted, { kind: "complaint", record: c }), aborted); // 같은 불만을 다시 올려도 그대로
   // 다른 의식·다른 선거에서 만든 불만은 옮겨 올 수 없다
-  const other = ceremony(id, 2, 3, { secrets, name: "2" }).keygen;
+  const other = ceremony(id, 2, 3, { secrets, name: "2", noConfirm: [0] }).keygen;
   assert.throws(() => dkgAccept(id, other, { kind: "complaint", record: c }), /공유 비밀 증명/);
+});
+
+test("확인과 불만은 둘 중 하나: 확인한 위원의 불만도, 불만을 낸 위원의 확인도 받지 않는다. n 명이 확인한 의식은 뒤집을 수 없다", () => {
+  const id = "dkg-final", { keygen: open, secrets } = ceremony(id, 2, 3, { noConfirm: [0] });
+  const confirm0 = (dkgRound3(id, open, 0, secrets[0]) as { confirm: { sig: { c: string; z: string } } }).confirm;
+  const done = dkgAccept(id, open, { kind: "confirm", trustee: 0, record: confirm0 });
+  assert.equal(dkgStatus(id, done).stage, "complete");
+  const key = electionPublicKey(el(id, done));
+  // 끝난 의식: 누가 내든 불만은 거부된다 (진짜 공유 비밀과 증명을 붙여도)
+  for (const [by, against] of [[0, 2], [1, 0], [2, 1]]) {
+    const c = complaint(id, done, by, against, secrets[by]);
+    assert.throws(() => dkgAccept(id, done, { kind: "complaint", record: c }), /확인한 위원은 불만을 낼 수 없습니다/);
+    // 투표함을 거치지 않고 기록에 끼워 넣어도 검증에서 거부된다 (중단으로 판정되지 않는다)
+    assert.throws(() => dkgStatus(id, { ...done, complaints: [c] }), /확인한 위원은 불만을 낼 수 없습니다/);
+    assert.throws(() => electionKey(el(id, { ...done, complaints: [c] })), /확인한 위원은 불만을 낼 수 없습니다/);
+  }
+  assert.equal(electionPublicKey(el(id, done)), key);
+  // 진행 중: 이미 확인한 위원 1 은 불만을 낼 수 없고, 아직 확인하지 않은 위원 0 은 낼 수 있다
+  assert.throws(() => dkgAccept(id, open, { kind: "complaint", record: complaint(id, open, 1, 0, secrets[1]) }), /확인한 위원은 불만을 낼 수 없습니다/);
+  const aborted = dkgAccept(id, open, { kind: "complaint", record: complaint(id, open, 0, 2, secrets[0]) });
+  assert.equal(dkgStatus(id, aborted).stage, "aborted");
+  // 불만을 낸 위원 0 의 확인은 받지 않는다
+  assert.throws(() => dkgAccept(id, aborted, { kind: "confirm", trustee: 0, record: confirm0 }), /확인한 위원은 불만을 낼 수 없습니다/);
+  assert.throws(() => dkgStatus(id, { ...aborted, confirms: [confirm0, aborted.confirms[1], aborted.confirms[2]] }), /확인한 위원은 불만을 낼 수 없습니다/);
+});
+
+/** 객체마다 항목 순서를 뒤집고 섞는다 (배열의 순서는 그대로). 저장소가 JSON 객체의 항목 순서를 지켜 주지 않는 경우를 흉내 낸다. */
+function reorder<T>(v: T, flip = true): T {
+  if (Array.isArray(v)) return v.map((x) => reorder(x, flip)) as T;
+  if (v === null || typeof v !== "object") return v;
+  const keys = Object.keys(v as object);
+  const order = flip ? [...keys].reverse() : [...keys].sort(() => Math.random() - 0.5);
+  return Object.fromEntries(order.map((k) => [k, reorder((v as Record<string, unknown>)[k], flip)])) as T;
+}
+
+test("항목 순서: 기록의 JSON 객체 항목 순서가 바뀌어 돌아와도 위원·투표함·검증이 모두 그대로 돌아간다", async () => {
+  const { doc, secrets } = await board(), e = doc.election, id = e.id, kg = e.keygen!;
+  for (const flip of [true, false]) {
+    const kg2 = reorder(kg, flip);
+    if (flip) assert.notEqual(JSON.stringify(kg2), JSON.stringify(kg));
+    assert.deepEqual(kg2, kg); // 내용은 같다
+    assert.deepEqual(dkgStatus(id, kg2), { stage: "complete", waiting: [], verdicts: [] });
+    assert.equal(transcriptHash(id, kg2), transcriptHash(id, kg));
+    secrets.forEach((s, i) => {
+      assert.deepEqual(dkgStep(id, kg2, i, s), { action: "done" });
+      assert.equal(dkgSecretShare(id, kg2, i, s), dkgSecretShare(id, kg, i, s));
+    });
+    // 같은 기록을 (원래 순서로든 바뀐 순서로든) 다시 올리는 것은 괜찮고, 기록은 달라지지 않는다
+    for (const [from, to] of [[kg, kg2], [kg2, kg], [kg2, kg2]]) for (let i = 0; i < kg.n; i++) {
+      assert.deepEqual(dkgAccept(id, to, { kind: "key", trustee: i, record: from.keys[i]! }), kg);
+      assert.deepEqual(dkgAccept(id, to, { kind: "deal", trustee: i, record: from.deals[i]! }), kg);
+      assert.deepEqual(dkgAccept(id, to, { kind: "confirm", trustee: i, record: from.confirms[i]! }), kg);
+    }
+    // 그래도 다른 기록으로 바꿔치기는 못 한다
+    assert.throws(() => dkgAccept(id, kg2, { kind: "key", trustee: 0, record: kg.keys[1]! }), /이미 다른 기록/);
+    assert.throws(() => dkgAccept(id, kg2, { kind: "deal", trustee: 0, record: { ...kg.deals[0]!, sig: kg.deals[1]!.sig } }), /이미 다른 기록/);
+    assert.throws(() => dkgAccept(id, kg2, { kind: "confirm", trustee: 0, record: kg.confirms[1]! }), /이미 다른 기록/);
+    // 게시판 전체도 마찬가지: 복호화 조각이 바이트까지 같고 검증 결과가 같다
+    const doc2 = reorder(doc, flip);
+    assert.deepEqual(verifyBoard(doc2), doc.tally!.counts);
+    assert.equal(keyTag(doc2.election), keyTag(e));
+    const d2 = trusteeDecrypt(doc2, 2, secrets[2]);
+    assert.deepEqual(ds(d2), ds(trusteeDecrypt(doc, 2, secrets[2]))); // 증명은 매번 새 난수를 쓰므로 조각만 견준다
+    checkPartial(e, aggregateBoard(doc), 2, d2);
+  }
+  // 진행 중인 기록과 중단된 기록에서도: 다음에 올릴 기록이 같고, 같은 불만을 다시 올려도 하나만 남는다
+  const pid = "dkg-order", ss = [dkgNewSecret(), dkgNewSecret(), dkgNewSecret()];
+  let p = dkgNew(2, 3, "1");
+  for (const kind of ["key", "deal"] as const) for (let i = 0; i < 3; i++) {
+    const step = dkgStep(pid, reorder(p), i, ss[i]);
+    assert.deepEqual(step, dkgStep(pid, p, i, ss[i]));
+    assert.equal(step.action, kind);
+    p = reorder(dkgAccept(pid, reorder(p), { kind, trustee: i, record: reorder((step as unknown as { record: never }).record) }));
+    assert.deepEqual(dkgStep(pid, p, i, ss[i]).action, i === 2 && kind === "key" ? "deal" : i === 2 ? "confirm" : "wait");
+  }
+  assert.deepEqual(dkgRound3(pid, reorder(p), 1, ss[1]), dkgRound3(pid, p, 1, ss[1]));
+  const c = complaint(pid, p, 0, 1, ss[0]);
+  const ab = dkgAccept(pid, p, { kind: "complaint", record: c });
+  assert.equal(dkgAccept(pid, reorder(ab), { kind: "complaint", record: reorder(c) }).complaints!.length, 1);
+});
+
+test("남의 기록이 든 자리: 내 자리의 통신 키·분배가 이 비밀로 만든 것이 아니면 기다리지 않고 알린다", () => {
+  const id = "dkg-slot", ss = [dkgNewSecret(), dkgNewSecret(), dkgNewSecret()], intruder = dkgNewSecret();
+  const keyBy = (kg: KeygenJson, i: number, s: string) => dkgAccept(id, kg, { kind: "key", trustee: i, record: dkgRound1(id, kg, i, s) });
+  const dealBy = (kg: KeygenJson, i: number, s: string) => dkgAccept(id, kg, { kind: "deal", trustee: i, record: dkgRound2(id, kg, i, s) });
+  const confirmBy = (kg: KeygenJson, i: number, s: string) => dkgAccept(id, kg, { kind: "confirm", trustee: i, record: (dkgRound3(id, kg, i, s) as { confirm: never }).confirm });
+  const notMineKey = /위원 0 자리의 통신 키는 이 비밀로 만든 것이 아닙니다: 다른 사람이 이 자리를 채웠거나/;
+  const notMineDeal = /위원 0 자리의 분배는 이 비밀로 만든 것이 아닙니다: 다른 사람이 이 자리를 채웠거나/;
+  // 통신 키 단계: 위원 0 의 자리를 다른 사람이 먼저 채웠다
+  let kg = keyBy(dkgNew(2, 3, "1"), 0, intruder);
+  assert.throws(() => dkgStep(id, kg, 0, ss[0]), notMineKey);
+  assert.deepEqual(dkgStep(id, kg, 1, ss[1]).action, "key"); // 다른 위원은 그대로 진행한다
+  assert.deepEqual(dkgStep(id, kg, 0, intruder), { action: "wait", stage: "keys", waiting: [1, 2] });
+  // 분배 단계
+  kg = keyBy(keyBy(kg, 1, ss[1]), 2, ss[2]);
+  assert.throws(() => dkgStep(id, kg, 0, ss[0]), notMineKey);
+  kg = dealBy(kg, 0, intruder);
+  assert.throws(() => dkgStep(id, kg, 0, ss[0]), notMineKey);
+  // 확인 단계와 끝난 뒤
+  kg = dealBy(dealBy(kg, 1, ss[1]), 2, ss[2]);
+  assert.equal(dkgStatus(id, kg).stage, "confirms");
+  assert.throws(() => dkgStep(id, kg, 0, ss[0]), notMineKey);
+  kg = confirmBy(confirmBy(confirmBy(kg, 0, intruder), 1, ss[1]), 2, ss[2]);
+  assert.equal(dkgStatus(id, kg).stage, "complete");
+  assert.throws(() => dkgStep(id, kg, 0, ss[0]), notMineKey);
+  assert.deepEqual(dkgStep(id, kg, 0, intruder), { action: "done" });
+  // 통신 키는 내 것인데 분배가 규약대로 만든 것이 아닌 경우 (내 통신 키를 아는 누군가가, 또는 고장 난 프로그램이 올렸다): 분배·확인 단계 모두에서 알린다
+  let k2 = dkgNew(2, 3, "2");
+  for (let i = 0; i < 3; i++) k2 = keyBy(k2, i, ss[i]);
+  const forged = dealWithBadShare(id, k2, 0, 2, ss[0], dkgRound2(id, k2, 0, ss[0]));
+  let d2 = dkgAccept(id, k2, { kind: "deal", trustee: 0, record: forged });
+  assert.throws(() => dkgStep(id, d2, 0, ss[0]), notMineDeal); // 분배 단계
+  assert.deepEqual(dkgStep(id, d2, 1, ss[1]).action, "deal");
+  d2 = dealBy(dealBy(d2, 1, ss[1]), 2, ss[2]);
+  assert.throws(() => dkgStep(id, d2, 0, ss[0]), notMineDeal); // 확인 단계
+  assert.deepEqual(dkgStep(id, d2, 1, ss[1]).action, "confirm");
+  assert.deepEqual(dkgStep(id, d2, 2, ss[2]).action, "complaints");
+  // 위원 번호를 잘못 넣은 경우도 같은 안내를 받는다
+  assert.throws(() => dkgStep(id, k2, 1, ss[0]), /위원 1 자리의 통신 키는 이 비밀로 만든 것이 아닙니다/);
 });
 
 let shared: Awaited<ReturnType<typeof simulate>> | undefined;
@@ -241,7 +362,8 @@ test("게시판 변조(문턱): 위원 목록·조각·키 생성 기록·방식
     ["선거 id 를 바꿈", /통신 키 서명/, () => { const d = clone(doc); d.election.id += "x"; return d; }],
     ["확인 하나를 뺌", /끝나지 않았습니다/, () => { const d = clone(doc); d.election.keygen!.confirms[3] = null; return d; }],
     ["커밋을 바꿈", /분배 서명/, () => { const d = clone(doc), k = d.election.keygen!; k.deals[2]!.commitments[1] = k.deals[1]!.commitments[1]; return d; }],
-    ["거짓 불만을 덧붙임", /불만 제기로 중단/, () => { const d = clone(doc); d.election.keygen!.complaints = [complaint(e.id, e.keygen!, 4, 0, secrets[4])]; return d; }],
+    ["끝난 의식에 불만을 덧붙임", /확인한 위원은 불만을 낼 수 없습니다/, () => { const d = clone(doc); d.election.keygen!.complaints = [complaint(e.id, e.keygen!, 4, 0, secrets[4])]; return d; }],
+    ["확인 하나를 불만으로 바꿈", /불만 제기로 중단/, () => { const d = clone(doc), k = d.election.keygen!; k.confirms[4] = null; k.complaints = [complaint(e.id, e.keygen!, 4, 0, secrets[4])]; return d; }],
     ["trustees 와 keygen 을 함께", /함께/, () => { const d = clone(doc); d.election.trustees = []; return d; }],
     ["전원 방식으로 꾸밈", /키 증명|scalar/, () => {
       const d = clone(doc); delete d.election.keygen; delete d.tally!.trustees;
@@ -291,6 +413,31 @@ test("투표함용 빠른 경로(문턱): 조각을 하나씩 확인하고, t �
   assert.throws(() => tallyFromAggregate(e, agg, dec([s1, s3, s4]), counted), /위원 목록/);
   assert.throws(() => tallyFromAggregate(e, agg, dec([s1, s3, s4]), counted, [1, 3, 3]), /위원 목록/);
   assert.throws(() => tallyFromAggregate(e, agg, dec([s3, s1, s4]), counted, [1, 3, 4]), /복호화 증명/);
+});
+
+test("공고된 게시판 머리: 위원은 기록 수와 마지막 체인 해시가 공고와 다른 게시판을 복호화하지 않는다", async () => {
+  const { doc, secrets } = await board(), head = boardHead(doc), n = doc.entries.length;
+  assert.deepEqual(head, { entries: n, head: doc.entries[n - 1].chainHash });
+  const plain = trusteeDecrypt(doc, 0, secrets[0]);
+  assert.deepEqual(ds(trusteeDecrypt(doc, 0, secrets[0], head)), ds(plain)); // 맞는 머리를 주면 결과는 같다 (증명의 난수만 다르다)
+  assert.deepEqual(ds(partialDecrypt(doc, 0, secrets[0], head)), ds(plain));
+  // 투표함이 마지막 표를 뺀 게시판을 준다: 그 자체로는 흠 없는 게시판이라 머리를 견주지 않으면 복호화해 준다
+  const cut: BoardJson = { ...doc, entries: doc.entries.slice(0, n - 1), tally: null };
+  assert.notDeepEqual(ds(trusteeDecrypt(cut, 0, secrets[0])), ds(plain));
+  assert.throws(() => trusteeDecrypt(cut, 0, secrets[0], head), /기록 수\(\d+\)가 공고된 수\(\d+\)와 다릅니다/);
+  // 수는 같고 내용이 다른 게시판 (마지막 표를 뺀 것의 머리를 공고했다고 하자)
+  assert.throws(() => trusteeDecrypt(cut, 0, secrets[0], { entries: n - 1, head: head.head }), /마지막 체인 해시가 공고된 값과 다릅니다/);
+  assert.deepEqual(boardHead(cut), { entries: n - 1, head: doc.entries[n - 2].chainHash });
+  trusteeDecrypt(cut, 0, secrets[0], boardHead(cut));
+  // 기록의 체인 해시만 공고에 맞춰 고쳐 쓴 게시판은 체인 검증에서 걸린다
+  const forged = clone(cut); forged.entries.push({ ...doc.entries[n - 2], chainHash: head.head });
+  assert.throws(() => trusteeDecrypt(forged, 0, secrets[0], head), /기록 \d+/);
+  assert.throws(() => trusteeDecrypt(doc, 0, secrets[0], { entries: "9" as never, head: head.head }), /형식/);
+  // 빈 게시판의 머리는 체인의 시작값이고, 전원 방식에서도 같은 인자를 쓸 수 있다
+  assert.deepEqual(boardHead({ ...doc, entries: [] }), { entries: 0, head: genesisOf(doc.election) });
+  const all = await simulate({ voters: 3, contests: [2], revote: false, trustees: 2 });
+  assert.deepEqual(ds(trusteeDecrypt(all.doc, 0, all.keys[0].x, boardHead(all.doc))), ds(trusteeDecrypt(all.doc, 0, all.keys[0].x)));
+  assert.throws(() => trusteeDecrypt(all.doc, 0, all.keys[0].x, { entries: 2, head: boardHead(all.doc).head }), /기록 수/);
 });
 
 test("전원 방식은 그대로다: 문턱 방식의 개표 기록 모양(위원 목록)을 붙이면 거부하고, 키 꼬리표는 비어 있다", async () => {
@@ -348,11 +495,37 @@ test("독립 구현과의 대조(문턱): 파이썬 검증기가 새로 만든 �
   const cfile = join(dir, "ceremony.json");
   writeFileSync(cfile, JSON.stringify({ id: doc.election.id, keygen: doc.election.keygen }));
   assert.match(execFileSync("python3", [python("verify.py")!, "--ceremony", cfile], { encoding: "utf8" }), new RegExp(electionPublicKey(doc.election)));
-  const { keygen, secrets } = ceremony("py-false", 2, 3);
+  const { keygen, secrets } = ceremony("py-false", 2, 3, { noConfirm: [1] });
   writeFileSync(cfile, JSON.stringify({ id: "py-false", keygen: dkgAccept("py-false", keygen, { kind: "complaint", record: complaint("py-false", keygen, 1, 0, secrets[1]) }) }));
   const ab = spawnSync("python3", [python("verify.py")!, "--ceremony", cfile], { encoding: "utf8" });
   assert.equal(ab.status, 1);
   assert.match(ab.stdout, /위원 1 의 잘못/);
+  // 정수의 표기 (9.1절): "t":3.0 이라고 적힌 파일은 JSON.parse 뒤에는 구별할 수 없어 이 구현은 받아들이고, 파이썬 검증기는 거부한다.
+  // 다시 직렬화하면 정해진 표기로 돌아온다 (투표함이 받은 글자를 그대로 내보내지 않는 이유)
+  const text = JSON.stringify(doc), odd = text.replace('"t":3,', '"t":3.0,').replace('"trustees":[0,', '"trustees":[0e0,');
+  assert.notEqual(odd, text);
+  assert.deepEqual(verifyBoard(JSON.parse(odd)), truth);
+  assert.equal(JSON.stringify(JSON.parse(odd)), text);
+  writeFileSync(file, odd);
+  const spelled = spawnSync("python3", [python("verify.py")!, file], { encoding: "utf8" });
+  assert.notEqual(spelled.status, 0);
+  assert.match(spelled.stdout, /문턱 설정/);
+  for (const bad of [{ t: true }, { t: "3" }, { t: 2.5 }, { n: 5.5 }]) assert.throws(() => dkgStatus(doc.election.id, { ...doc.election.keygen!, ...bad } as never), /문턱 설정/);
+  for (const who of [[0, 2.5, 4], [0, "2", 4], [0, true, 4], [0, null, 4]]) assert.throws(() => verifyBoard({ ...doc, tally: { ...doc.tally!, trustees: who as never } }), /위원 목록/);
+  // 끝에 줄바꿈이 붙은 값, 배열이 아닌 complaints 는 양쪽 모두 거부한다
+  const kgOf = (f: (k: KeygenJson) => void) => { const k = clone(doc.election.keygen!); f(k); return k; };
+  for (const [why, k] of [
+    [/의식 이름/, kgOf((k) => { k.ceremony += "\n"; })], [/통신 키 기록의 형식/, kgOf((k) => { k.keys[0]!.e += "\n"; })],
+    [/확인 기록의 형식/, kgOf((k) => { k.confirms[1]!.sig.z += "\n"; })], [/몫의 형식/, kgOf((k) => { k.deals[0]!.shares[1] += "\n"; })],
+    [/불만 기록의 형식/, kgOf((k) => { k.complaints = null as never; })], [/불만 기록의 형식/, kgOf((k) => { k.complaints = {} as never; })],
+    [/불만 기록의 형식/, kgOf((k) => { k.complaints = "" as never; })], [/불만 기록의 형식/, kgOf((k) => { k.complaints = 0 as never; })],
+  ] as const) assert.throws(() => dkgStatus(doc.election.id, k), why);
+  // 끝난 의식에 덧붙인 불만은 중단이 아니라 틀린 기록이다
+  const full = ceremony("py-final", 2, 3);
+  writeFileSync(cfile, JSON.stringify({ id: "py-final", keygen: { ...full.keygen, complaints: [complaint("py-final", full.keygen, 1, 0, full.secrets[1])] } }));
+  const late = spawnSync("python3", [python("verify.py")!, "--ceremony", cfile], { encoding: "utf8" });
+  assert.notEqual(late.status, 0);
+  assert.match(late.stdout + late.stderr, /확인한 위원은 불만을 낼 수 없/);
 });
 
 test("독립 구현과의 대조(문턱): 파이썬으로 따로 구현한 위원 쪽 계산이 새로 치른 의식의 기록과 바이트까지 같다", { skip: !python("test_dkg.py") && "gpyo-verify 또는 python3 이 없음" }, () => {
