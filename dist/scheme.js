@@ -19,14 +19,47 @@ export function scheme(G, rnd = defaultRnd(G.q)) {
             h.update(u32(p.length)).update(p);
         return mod(BigInt("0x" + bytesToHex(h.digest())));
     }
+    // ── 고정 밑의 거듭제곱 ──
+    // 거의 모든 거듭제곱의 밑이 g 아니면 선거 공개키 h 다. 밑마다 4비트 창의 표를 한 번 만들어 두면
+    // 거듭제곱 한 번이 덧셈 64번으로 끝난다 (순위 선택처럼 칸이 많은 표에서 차이가 크다). 값은 G.exp 와 같다.
+    function fixedBase(base) {
+        const rows = [];
+        for (let bits = G.q, p = base; bits > 0n; bits >>= 4n) {
+            const row = [G.id];
+            for (let j = 1; j < 16; j++)
+                row.push(G.mul(row[j - 1], p));
+            rows.push(row);
+            p = G.mul(row[15], p);
+        }
+        return (k) => {
+            let r = G.id;
+            for (let i = 0, e = mod(k); i < rows.length; i++, e >>= 4n)
+                r = G.mul(r, rows[i][Number(e & 15n)]); // 자릿수가 0 이어도 건너뛰지 않는다
+            return r;
+        };
+    }
+    let gTable, hTable;
+    /** b^k. 밑이 g 이거나 마지막으로 쓴 공개키와 같은 객체면 표를 쓴다. */
+    function pow(b, k) {
+        if (b === G.g)
+            return (gTable ??= fixedBase(G.g))(k);
+        if (hTable && b === hTable.h)
+            return hTable.pow(k);
+        return G.exp(b, k);
+    }
+    /** 공개키 h 의 표를 준비한다 (같은 h 로 여러 칸을 다룰 때 한 번만 만든다). */
+    function useKey(h) {
+        if (G.valid(h) && !(hTable && hTable.h === h))
+            hTable = { h, pow: fixedBase(h) };
+    }
     // ── 핵심: Chaum–Pedersen 의 검증식 ──
     /** 응답 (c, z) 로부터 커밋 (A, B) 를 되살린다. A = b1^z · y1^-c, B = b2^z · y2^-c */
     function recommit(b1, b2, y1, y2, c, z) {
-        return [G.mul(G.exp(b1, z), G.inv(G.exp(y1, c))), G.mul(G.exp(b2, z), G.inv(G.exp(y2, c)))];
+        return [G.mul(pow(b1, z), G.inv(G.exp(y1, c))), G.mul(pow(b2, z), G.inv(G.exp(y2, c)))];
     }
     function proveEq(domain, ctx, b1, b2, y1, y2, x) {
         const w = rnd();
-        const c = H(domain, ctx, [b1, b2, y1, y2, G.exp(b1, w), G.exp(b2, w)]);
+        const c = H(domain, ctx, [b1, b2, y1, y2, pow(b1, w), pow(b2, w)]);
         return { c, z: mod(w + c * x) };
     }
     function verifyEq(domain, ctx, b1, b2, y1, y2, p) {
@@ -42,33 +75,34 @@ export function scheme(G, rnd = defaultRnd(G.q)) {
         let x = rnd();
         while (x === 0n)
             x = rnd();
-        const h = G.exp(G.g, x);
+        const h = pow(G.g, x);
         const w = rnd();
-        const c = H("pok", ctx, [h, G.exp(G.g, w)]);
+        const c = H("pok", ctx, [h, pow(G.g, w)]);
         return { x, h, pok: { c, z: mod(w + c * x) } };
     }
     function verifyKey(ctx, h, pok) {
         if (!pok || !scalarOk(pok.c) || !scalarOk(pok.z) || !G.valid(h) || G.eq(h, G.id))
             return false;
-        const A = G.mul(G.exp(G.g, pok.z), G.inv(G.exp(h, pok.c)));
+        const A = G.mul(pow(G.g, pok.z), G.inv(G.exp(h, pok.c)));
         return H("pok", ctx, [h, A]) === pok.c;
     }
     const combineKeys = (hs) => hs.reduce(G.mul, G.id);
     // ── 암호화 ──
-    const encrypt = (h, m, r) => ({ a: G.exp(G.g, r), b: G.mul(G.exp(h, r), G.exp(G.g, m)) });
+    const encrypt = (h, m, r) => { useKey(h); return { a: pow(G.g, r), b: G.mul(pow(h, r), pow(G.g, m)) }; };
     const addCt = (x, y) => ({ a: G.mul(x.a, y.a), b: G.mul(x.b, y.b) });
     const zeroCt = { a: G.id, b: G.id };
     /** ct 가 0..max 중 하나를 암호화한다는 OR 증명 (참인 가지 하나 + 나머지는 시뮬레이션) */
     function proveRange(ctx, h, ct, m, r, max) {
         const c = [], z = [], commits = [];
         let w = 0n;
+        useKey(h);
         for (let j = 0; j <= max; j++) {
-            const yj = G.mul(ct.b, G.inv(G.exp(G.g, BigInt(j))));
+            const yj = G.mul(ct.b, G.inv(pow(G.g, BigInt(j))));
             if (j === m) {
                 w = rnd();
                 c.push(0n);
                 z.push(0n);
-                commits.push(G.exp(G.g, w), G.exp(h, w));
+                commits.push(pow(G.g, w), pow(h, w));
             }
             else {
                 const cj = rnd(), zj = rnd();
@@ -88,16 +122,19 @@ export function scheme(G, rnd = defaultRnd(G.q)) {
         if (![...p.c, ...p.z].every(scalarOk) || ![h, ct?.a, ct?.b].every(G.valid))
             return false;
         const commits = [];
+        useKey(h);
         for (let j = 0; j <= max; j++) {
-            const yj = G.mul(ct.b, G.inv(G.exp(G.g, BigInt(j))));
+            const yj = G.mul(ct.b, G.inv(pow(G.g, BigInt(j))));
             commits.push(...recommit(G.g, h, ct.a, yj, p.c[j], p.z[j]));
         }
         return H("range", ctx, [h, ct.a, ct.b, ...commits]) === mod(p.c.reduce((s, v) => s + v, 0n));
     }
     // ── 표 ──
     /** 표의 문맥: 선거·문항·투표권 토큰·암호문 전체를 묶는다. 남의 표를 베끼거나 증명을 옮겨 붙일 수 없게 한다. */
-    function ballotCtx(base, cts, i) {
-        const parts = [base, u32(cts.length), ...cts.flatMap((c) => [G.enc(c.a), G.enc(c.b)]), u32(i)];
+    const ballotCtx = (base, cts, i) => ballotCtxOf(base, cts)(i);
+    /** 같은 표의 문맥을 여러 번 만들 때 쓴다: 암호문은 한 번만 인코딩하고 끝의 번호만 바꾼다 (칸이 많은 문항에서 차이가 크다). */
+    function ballotCtxOf(base, cts) {
+        const parts = [base, u32(cts.length), ...cts.flatMap((c) => [G.enc(c.a), G.enc(c.b)]), u32(0)];
         const out = new Uint8Array(parts.reduce((n, p) => n + 4 + p.length, 0));
         let o = 0;
         for (const p of parts) {
@@ -105,7 +142,7 @@ export function scheme(G, rnd = defaultRnd(G.q)) {
             out.set(p, o + 4);
             o += 4 + p.length;
         }
-        return out;
+        return (i) => { const c = out.slice(); c.set(u32(i), c.length - 4); return c; };
     }
     /** 선택지 n 개 중 choice 하나에 1, 나머지에 0. (기권은 별도 선택지로 둔다) */
     function castBallotOpen(base, h, n, choice) {
@@ -113,9 +150,11 @@ export function scheme(G, rnd = defaultRnd(G.q)) {
             throw new Error("choice out of range");
         const rs = Array.from({ length: n }, rnd);
         const cts = rs.map((r, i) => encrypt(h, i === choice ? 1n : 0n, r));
-        const range = cts.map((ct, i) => proveRange(ballotCtx(base, cts, i), h, ct, i === choice ? 1 : 0, rs[i], 1));
+        const ctx = ballotCtxOf(base, cts);
+        const range = cts.map((ct, i) => proveRange(ctx(i), h, ct, i === choice ? 1 : 0, rs[i], 1));
         const S = cts.reduce(addCt, zeroCt), R = mod(rs.reduce((s, v) => s + v, 0n));
-        const sum = proveEq("sum", ballotCtx(base, cts, n), G.g, h, S.a, G.mul(S.b, G.inv(G.g)), R);
+        useKey(h);
+        const sum = proveEq("sum", ctx(n), G.g, h, S.a, G.mul(S.b, G.inv(G.g)), R);
         return { ballot: { cts, range, sum }, rs };
     }
     const castBallot = (base, h, n, choice) => castBallotOpen(base, h, n, choice).ballot;
@@ -130,31 +169,48 @@ export function scheme(G, rnd = defaultRnd(G.q)) {
             return false;
         if (!b.cts.every((c) => c && G.valid(c.a) && G.valid(c.b)))
             return false;
+        const ctx = ballotCtxOf(base, b.cts);
         for (let i = 0; i < n; i++)
-            if (!verifyRange(ballotCtx(base, b.cts, i), h, b.cts[i], b.range[i], 1))
+            if (!verifyRange(ctx(i), h, b.cts[i], b.range[i], 1))
                 return false;
         const S = b.cts.reduce(addCt, zeroCt);
-        return verifyEq("sum", ballotCtx(base, b.cts, n), G.g, h, S.a, G.mul(S.b, G.inv(G.g)), b.sum);
+        useKey(h);
+        return verifyEq("sum", ctx(n), G.g, h, S.a, G.mul(S.b, G.inv(G.g)), b.sum);
     }
     // ── 개표 ──
     const aggregate = (ballots, n) => Array.from({ length: n }, (_, i) => ballots.reduce((s, b) => addCt(s, b.cts[i]), zeroCt));
     /** 개표 위원 한 명의 부분 복호화 d = a^x 와 그 증명 */
     function partialDecrypt(ctx, x, ct) {
         const d = G.exp(ct.a, x);
-        return { d, proof: proveEq("dec", ctx, G.g, ct.a, G.exp(G.g, x), d, x) };
+        return { d, proof: proveEq("dec", ctx, G.g, ct.a, pow(G.g, x), d, x) };
     }
     const verifyShare = (ctx, hi, ct, s) => !!s && G.valid(s.d) && verifyEq("dec", ctx, G.g, ct.a, hi, s.d, s.proof);
-    /** 모든 위원의 조각을 곱해 g^m 을 얻고, m 을 0..maxVotes 에서 찾는다. */
+    /** 모든 위원의 조각을 곱해 g^m 을 얻고, m 을 0..maxVotes 에서 찾는다. 칸이 많으면 dlogTable 로 만든 표를 대신 넘긴다. */
     function combine(ct, shares, maxVotes) {
         const gm = G.mul(ct.b, G.inv(shares.reduce(G.mul, G.id)));
+        if (typeof maxVotes === "function")
+            return maxVotes(gm);
         let acc = G.id;
         for (let m = 0; m <= maxVotes; m++, acc = G.mul(acc, G.g))
             if (G.eq(acc, gm))
                 return m;
         throw new Error("합계가 범위를 벗어났습니다 (표 수보다 큼)");
     }
+    /** g^0..g^maxVotes 를 한 번만 계산해 두는 이산로그 표. 칸마다 다시 세지 않도록 순위 선택처럼 칸이 많은 문항에서 쓴다. */
+    function dlogTable(maxVotes) {
+        const t = new Map();
+        let acc = G.id;
+        for (let m = 0; m <= maxVotes; m++, acc = G.mul(acc, G.g))
+            t.set(bytesToHex(G.enc(acc)), m);
+        return (gm) => {
+            const m = t.get(bytesToHex(G.enc(gm)));
+            if (m === undefined)
+                throw new Error("합계가 범위를 벗어났습니다 (표 수보다 큼)");
+            return m;
+        };
+    }
     return { G, H, recommit, proveEq, verifyEq, keygen, verifyKey, combineKeys, encrypt, addCt, proveRange, verifyRange,
-        ballotCtx, castBallot, castBallotOpen, checkOpening, verifyBallot, aggregate, partialDecrypt, verifyShare, combine };
+        ballotCtx, castBallot, castBallotOpen, checkOpening, verifyBallot, aggregate, partialDecrypt, verifyShare, combine, dlogTable };
 }
 function defaultRnd(q) {
     return () => {

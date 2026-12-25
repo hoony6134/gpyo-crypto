@@ -48,5 +48,6 @@ export declare function scheme<E>(G: Group<E>, rnd?: () => bigint): {
     aggregate: (ballots: Ballot<E>[], n: number) => Ct<E>[];
     partialDecrypt: (ctx: Uint8Array, x: bigint, ct: Ct<E>) => Share<E>;
     verifyShare: (ctx: Uint8Array, hi: E, ct: Ct<E>, s: Share<E>) => boolean;
-    combine: (ct: Ct<E>, shares: E[], maxVotes: number) => number;
+    combine: (ct: Ct<E>, shares: E[], maxVotes: number | ((gm: E) => number)) => number;
+    dlogTable: (maxVotes: number) => (gm: E) => number;
 };
