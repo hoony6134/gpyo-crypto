@@ -1,0 +1,18 @@
+{
+  "name": "gpyo-crypto",
+  "version": "0.1.0",
+  "description": "지표 — 동형 집계 암호 코어 (지수 ElGamal, 영지식 증명, 분할 복호화, 은닉 서명 투표권, 게시판 검증)",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist", "src", "PROTOCOL.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "export-board": "tsx test/export-board.ts"
+  },
+  "dependencies": { "@noble/curves": "^2.0.0", "@noble/hashes": "^2.0.0" },
+  "devDependencies": { "@types/node": "^22.0.0", "tsx": "^4.19.0", "typescript": "^5.7.0" }
+}
