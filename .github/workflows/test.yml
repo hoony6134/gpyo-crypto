@@ -10,3 +10,5 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      # dist 는 저장소에 함께 올린다 (다른 저장소가 깃 주소로 바로 받아 쓰도록). 소스와 어긋나면 실패.
+      - run: rm -rf dist && npm run build && git diff --exit-code -- dist && test -z "$(git status --porcelain -- dist)"
