@@ -1,6 +1,6 @@
 {
   "name": "gpyo-crypto",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "지표 — 동형 집계 암호 코어 (지수 ElGamal, 영지식 증명, 분할 복호화, 문턱 키 생성, 은닉 서명 투표권, 게시판 검증)",
   "license": "AGPL-3.0-only",
   "type": "module",
