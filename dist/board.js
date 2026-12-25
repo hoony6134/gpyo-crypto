@@ -23,6 +23,7 @@ const parseP = (s) => G.dec(unhex(s, 32));
 // ── 문맥 문자열 ──
 export const trusteeCtx = (id, i) => te.encode(`gpyo/trustee|${id}|${i}`);
 export const ballotBase = (id, contest, token) => te.encode(`gpyo/ballot|${id}|${contest}|${token}`);
+export const rankedBase = (id, contest, token, options, depth, blank) => te.encode(`gpyo/ranked|${id}|${contest}|${token}|${options}|${depth}|${blank ? 1 : 0}`);
 export const decCtx = (id, contest, option, trustee) => te.encode(`gpyo/dec|${id}|${contest}|${option}|${trustee}`);
 export const tokenMessage = (id, token) => te.encode(`gpyo/token|${id}|${token}`);
 export const genesis = (id) => hex(sha256(te.encode(`gpyo/chain|${id}`)));
@@ -48,7 +49,72 @@ export function electionKey(e) {
     });
     return { h: S.combineKeys(hs), hs };
 }
-function encodeBallots(bs) {
+// ── 문항의 모양 ──
+/** 순위 선택 문항 하나의 칸 수 상한. 넘으면 선거를 만들 수 없다 (후보가 많으면 섞음 방식이 필요하다). */
+export const MAX_RANKED_CELLS = 256;
+/**
+ * 순위 조합의 표준 순서. 칸 번호 = 이 배열에서의 위치.
+ * (기권 허용이면 빈 조합 [] 이 맨 앞) → 길이 1 → 길이 2 → … → 길이 depth, 같은 길이 안에서는 선택지 번호의 사전순.
+ * 예) k=3, depth=2: [0] [1] [2] [0,1] [0,2] [1,0] [1,2] [2,0] [2,1]
+ */
+export function rankedTuples(options, depth, blank = false) {
+    if (!Number.isInteger(options) || options < 1 || !Number.isInteger(depth) || depth < 1 || depth > options)
+        throw new Error("순위 선택 설정");
+    let n = blank ? 1 : 0;
+    for (let l = 1, w = 1; l <= depth; l++) {
+        w *= options - l + 1;
+        n += w;
+        if (n > MAX_RANKED_CELLS)
+            throw new Error("순위 조합이 너무 많습니다");
+    }
+    const out = blank ? [[]] : [];
+    let level = [[]];
+    for (let l = 1; l <= depth; l++) {
+        level = level.flatMap((t) => Array.from({ length: options }, (_, o) => o).filter((o) => !t.includes(o)).map((o) => [...t, o]));
+        out.push(...level);
+    }
+    return out;
+}
+/** 문항 설정을 해석한다. 모르는 유형이나 잘못된 값은 거부한다. */
+export function contestShape(c) {
+    if (!c || !Array.isArray(c.options) || c.options.length < 1)
+        throw new Error("문항 형식");
+    const options = c.options.length;
+    if (c.type === undefined || c.type === "choice") {
+        if (c.depth !== undefined || c.allowBlank !== undefined)
+            throw new Error("단일 선택 문항에 순위 설정이 있습니다");
+        return { ranked: false, options, depth: 1, blank: false, cells: options, tuples: null };
+    }
+    if (c.type !== "ranked")
+        throw new Error("모르는 문항 유형");
+    if (c.allowBlank !== undefined && typeof c.allowBlank !== "boolean")
+        throw new Error("순위 선택 설정");
+    const depth = c.depth === undefined ? 2 : c.depth, blank = c.allowBlank ?? false;
+    const tuples = rankedTuples(options, depth, blank);
+    return { ranked: true, options, depth, blank, cells: tuples.length, tuples };
+}
+/** 증명의 문맥 바탕. 순위 선택은 영역 이름이 다르고 조합을 정하는 값(선택지 수·순위 수·기권 허용)이 함께 묶인다. */
+export function contestBase(e, contest, token) {
+    const s = contestShape(e.contests[contest]);
+    return s.ranked ? rankedBase(e.id, contest, token, s.options, s.depth, s.blank) : ballotBase(e.id, contest, token);
+}
+/** 유권자의 선택을 칸 번호로 바꾼다. 단일 선택은 선택지 번호, 순위 선택은 [1순위, 2순위, …] (뒤 순위는 생략 가능). */
+export function choiceCell(c, choice) {
+    const s = contestShape(c);
+    if (!s.ranked) {
+        if (typeof choice !== "number" || !Number.isInteger(choice) || choice < 0 || choice >= s.cells)
+            throw new Error("선택이 범위를 벗어났습니다");
+        return choice;
+    }
+    if (!Array.isArray(choice) || !choice.every((o) => Number.isInteger(o)))
+        throw new Error("순위 선택은 [1순위, 2순위, …] 로 적습니다");
+    const key = choice.join(","), i = s.tuples.findIndex((t) => t.join(",") === key);
+    if (i < 0)
+        throw new Error("허용되지 않는 순위 조합입니다");
+    return i;
+}
+/** 문항별 표를 표준 형태의 문자열로 적는다. */
+export function encodeBallots(bs) {
     const raw = bs.map((b) => [
         b.cts.map((c) => [hexP(c.a), hexP(c.b)]),
         b.range.map((p) => [p.c.map(hexS), p.z.map(hexS)]),
@@ -62,7 +128,7 @@ export function parseBallot(e, ballot) {
     if (!Array.isArray(v) || v.length !== 2 || v[0] !== 1 || !Array.isArray(v[1]) || v[1].length !== e.contests.length)
         throw new Error("표 형식");
     const bs = v[1].map((r, k) => {
-        const n = e.contests[k].options.length;
+        const n = contestShape(e.contests[k]).cells;
         if (!Array.isArray(r) || r.length !== 3 || r[0].length !== n || r[1].length !== n || r[2].length !== 2)
             throw new Error("칸 수");
         return {
@@ -77,19 +143,18 @@ export function parseBallot(e, ballot) {
         throw new Error("표준 형태가 아님");
     return bs;
 }
-/** [유권자의 브라우저] 문항별 선택으로 표를 만든다. opening 은 제출 전 감사에만 쓰고, 제출하는 표에서는 버린다. */
 export function castVote(e, token, choices) {
     if (choices.length !== e.contests.length)
         throw new Error("문항 수");
     const { h } = electionKey(e);
-    const parts = choices.map((c, k) => S.castBallotOpen(ballotBase(e.id, k, token), h, e.contests[k].options.length, c));
+    const parts = choices.map((c, k) => S.castBallotOpen(contestBase(e, k, token), h, contestShape(e.contests[k]).cells, choiceCell(e.contests[k], c)));
     const ballot = encodeBallots(parts.map((p) => p.ballot));
     return { ballot, receipt: receiptOf(ballot), opening: parts.map((p) => p.rs.map(hexS)) };
 }
 /** [투표함·누구나] 표의 모든 증명을 확인한다. 틀리면 예외. */
 export function checkBallot(e, h, token, ballot) {
     const bs = parseBallot(e, ballot);
-    bs.forEach((b, k) => { if (!S.verifyBallot(ballotBase(e.id, k, token), h, e.contests[k].options.length, b))
+    bs.forEach((b, k) => { if (!S.verifyBallot(contestBase(e, k, token), h, contestShape(e.contests[k]).cells, b))
         throw new Error(`문항 ${k}: 증명`); });
     return bs;
 }
@@ -97,7 +162,9 @@ export function checkBallot(e, h, token, ballot) {
 export function auditBallot(e, ballot, choices, opening) {
     try {
         const { h } = electionKey(e);
-        return parseBallot(e, ballot).every((b, k) => S.checkOpening(h, b.cts, choices[k], opening[k].map(parseS)));
+        if (choices.length !== e.contests.length || opening.length !== e.contests.length)
+            return false;
+        return parseBallot(e, ballot).every((b, k) => S.checkOpening(h, b.cts, choiceCell(e.contests[k], choices[k]), opening[k].map(parseS)));
     }
     catch {
         return false;
@@ -139,7 +206,7 @@ export function countedBallots(doc) {
 }
 export function aggregateBoard(doc) {
     const counted = countedBallots(doc);
-    return doc.election.contests.map((c, k) => S.aggregate(counted.map((bs) => bs[k]), c.options.length));
+    return doc.election.contests.map((c, k) => S.aggregate(counted.map((bs) => bs[k]), contestShape(c).cells));
 }
 /** [개표 위원의 기기] 합친 암호문에 대한 자기 몫의 부분 복호화. 결과는 [문항][선택지]. */
 export function trusteeDecrypt(doc, index, x) {
@@ -151,7 +218,7 @@ export function trusteeDecrypt(doc, index, x) {
 }
 /** 위원별 결과 [위원][문항][선택지] 를 게시판 형식 [문항][선택지][위원] 으로 묶고 합계를 낸다. */
 export function assembleTally(doc, perTrustee) {
-    const decryptions = doc.election.contests.map((c, k) => c.options.map((_, o) => perTrustee.map((t) => t[k][o])));
+    const decryptions = doc.election.contests.map((c, k) => Array.from({ length: contestShape(c).cells }, (_, o) => perTrustee.map((t) => t[k][o])));
     const counts = verifyBoard({ ...doc, tally: { decryptions, counts: [] } }, true);
     return { decryptions, counts };
 }
@@ -167,7 +234,7 @@ export function aggregateTrusted(e, entries) {
             last.set(en.token, { rev: en.revision, ballot: en.ballot });
     }
     const bs = [...last.values()].map((v) => parseBallot(e, v.ballot));
-    return { agg: e.contests.map((c, k) => S.aggregate(bs.map((b) => b[k]), c.options.length)), counted: bs.length };
+    return { agg: e.contests.map((c, k) => S.aggregate(bs.map((b) => b[k]), contestShape(c).cells)), counted: bs.length };
 }
 /** 위원 한 명의 부분 복호화 [문항][선택지] 를 합친 암호문에 대해 확인한다. 틀리면 예외. */
 export function checkTrusteeShares(e, agg, trustee, shares) {
@@ -196,14 +263,15 @@ export function tallyFromAggregate(e, agg, decryptions, counted) {
             throw new Error("조각 수");
         return decryptions[k][o][t];
     }))));
+    const dlog = S.dlogTable(counted); // g^0..g^표 수 를 한 번만 만든다
     return agg.map((row, k) => {
-        const r = row.map((ct, o) => S.combine(ct, perTrustee.map((p) => p[k][o]), counted));
+        const r = row.map((ct, o) => S.combine(ct, perTrustee.map((p) => p[k][o]), dlog));
         if (r.reduce((a, b) => a + b, 0) !== counted)
             throw new Error(`문항 ${k}: 득표 합 ≠ 표 수`);
         return r;
     });
 }
-/** [누구나] 게시판 전체 검증. 성공하면 [문항][선택지] 득표를 돌려주고, 하나라도 틀리면 예외. */
+/** [누구나] 게시판 전체 검증. 성공하면 [문항][칸] 득표를 돌려주고 (순위 선택 문항은 조합별 표 수, rankedTuples 순서), 하나라도 틀리면 예외. */
 export function verifyBoard(doc, skipCountCheck = false) {
     if (doc.format !== "gpyo-board/v1")
         throw new Error("형식");
@@ -211,9 +279,77 @@ export function verifyBoard(doc, skipCountCheck = false) {
     const counted = countedBallots(doc);
     if (!doc.tally)
         throw new Error("아직 개표되지 않았습니다");
-    const agg = e.contests.map((c, k) => S.aggregate(counted.map((bs) => bs[k]), c.options.length));
+    const agg = e.contests.map((c, k) => S.aggregate(counted.map((bs) => bs[k]), contestShape(c).cells));
     const counts = tallyFromAggregate(e, agg, doc.tally.decryptions, counted.length);
     if (!skipCountCheck && JSON.stringify(counts) !== JSON.stringify(doc.tally.counts))
         throw new Error("발표된 결과와 다시 계산한 결과가 다릅니다");
     return counts;
+}
+/**
+ * 조합별 표 수만으로 탈락·이양을 계산한다 (PROTOCOL.md 8절). 표를 한 장씩 열지 않고도 결과가 정확히 같다:
+ * 표의 내용은 조합이 전부이고, 같은 조합의 표는 모든 단계에서 똑같이 움직이기 때문이다.
+ * 입력만으로 결과가 정해지는 순수 함수다.
+ */
+export function rankedRounds(options, tuples, counts, rule = {}) {
+    if (tuples.length !== counts.length || !counts.every((n) => Number.isInteger(n) && n >= 0))
+        throw new Error("조합별 표 수");
+    const denominator = rule.denominator ?? "continuing", tieBreak = rule.tieBreak ?? "lookback";
+    if (!["continuing", "valid", "counted"].includes(denominator) || !["lookback", "stop"].includes(tieBreak))
+        throw new Error("개표 규칙");
+    const total = counts.reduce((a, b) => a + b, 0);
+    const blank = tuples.reduce((s, t, i) => s + (t.length ? 0 : counts[i]), 0), valid = total - blank;
+    const active = Array(options).fill(true);
+    const rounds = [];
+    const done = (status, winner, tied = []) => ({ status, winner, tied, blank, valid, rounds });
+    for (;;) {
+        const t = Array(options).fill(0);
+        let exhausted = 0;
+        tuples.forEach((tu, i) => {
+            if (!tu.length)
+                return;
+            const first = tu.find((o) => active[o]);
+            if (first === undefined)
+                exhausted += counts[i];
+            else
+                t[first] += counts[i];
+        });
+        const den = denominator === "continuing" ? valid - exhausted : denominator === "valid" ? valid : total;
+        const round = { tallies: t.map((n, o) => (active[o] ? n : null)), exhausted, denominator: den, eliminated: null };
+        rounds.push(round);
+        const alive = t.map((_, o) => o).filter((o) => active[o]);
+        const max = Math.max(...alive.map((o) => t[o]));
+        if (2 * max > den)
+            return done("elected", alive.find((o) => t[o] === max));
+        if (alive.length === 1 || valid - exhausted === 0)
+            return done("no-majority", null);
+        const min = Math.min(...alive.map((o) => t[o]));
+        let lowest = alive.filter((o) => t[o] === min);
+        if (lowest.length > 1 && tieBreak === "lookback") {
+            // 바로 앞 단계부터 거슬러 올라가며, 그 단계에서 더 적게 얻은 후보만 남긴다
+            for (let r = rounds.length - 2; r >= 0 && lowest.length > 1; r--) {
+                const m = Math.min(...lowest.map((o) => rounds[r].tallies[o]));
+                lowest = lowest.filter((o) => rounds[r].tallies[o] === m);
+            }
+            if (lowest.length === 1)
+                round.tie = "lookback";
+        }
+        if (lowest.length > 1 && rule.order) {
+            const pick = rule.order.find((o) => lowest.includes(o));
+            if (pick !== undefined) {
+                lowest = [pick];
+                round.tie = "order";
+            }
+        }
+        if (lowest.length > 1)
+            return done("tie", null, lowest);
+        round.eliminated = lowest[0];
+        active[lowest[0]] = false;
+    }
+}
+/** 순위 선택 문항의 조합별 표 수(verifyBoard 결과의 한 줄)로 개표 결과를 낸다. 규칙은 문항 설정을 따르고 rule 로 덮어쓸 수 있다. */
+export function rankedOutcome(c, counts, rule = {}) {
+    const s = contestShape(c);
+    if (!s.ranked)
+        throw new Error("순위 선택 문항이 아닙니다");
+    return rankedRounds(s.options, s.tuples, counts, { denominator: c.denominator, tieBreak: c.tieBreak, ...rule });
 }
