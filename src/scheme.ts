@@ -1,0 +1,161 @@
+// 지수 ElGamal + 영지식 증명 + 분할 복호화 (Helios / Belenios 의 동형 집계 부분집합).
+// 모든 증명은 하나의 핵심으로 환원된다: "log_{b1} y1 = log_{b2} y2" (Chaum–Pedersen).
+//   - 표의 각 칸이 0..max 중 하나: 위 증명의 OR 합성
+//   - 칸의 합이 정확히 total: 합친 암호문에 대한 위 증명
+//   - 개표 위원의 부분 복호화가 올바름: 위 증명
+//   - 개표 위원이 자기 비밀키를 안다: Schnorr (b2 = y2 = 항등원인 특수한 경우로 처리하지 않고 따로 둔다)
+import { sha512 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import type { Group } from "./group.ts";
+
+export type Ct<E> = { a: E; b: E }; // (g^r, h^r · g^m)
+export type EqProof = { c: bigint; z: bigint };
+export type OrProof = { c: bigint[]; z: bigint[] };
+export type Ballot<E> = { cts: Ct<E>[]; range: OrProof[]; sum: EqProof };
+export type Share<E> = { d: E; proof: EqProof };
+
+const te = new TextEncoder();
+const u32 = (n: number) => new Uint8Array([n >>> 24, n >>> 16, n >>> 8, n]);
+
+export function scheme<E>(G: Group<E>, rnd: () => bigint = defaultRnd(G.q)) {
+  const mod = (x: bigint) => ((x % G.q) + G.q) % G.q;
+  const scalarOk = (x: unknown) => typeof x === "bigint" && x >= 0n && x < G.q;
+
+  /** 강한 Fiat–Shamir: 도메인, 문맥, 명제, 커밋을 모두 길이 접두로 넣는다. */
+  function H(domain: string, ctx: Uint8Array, elems: E[]): bigint {
+    const parts = [te.encode("gpyo/v1/" + G.name), te.encode(domain), ctx, ...elems.map(G.enc)];
+    const h = sha512.create();
+    for (const p of parts) h.update(u32(p.length)).update(p);
+    return mod(BigInt("0x" + bytesToHex(h.digest())));
+  }
+
+  // ── 핵심: Chaum–Pedersen 의 검증식 ──
+  /** 응답 (c, z) 로부터 커밋 (A, B) 를 되살린다. A = b1^z · y1^-c, B = b2^z · y2^-c */
+  function recommit(b1: E, b2: E, y1: E, y2: E, c: bigint, z: bigint): [E, E] {
+    return [G.mul(G.exp(b1, z), G.inv(G.exp(y1, c))), G.mul(G.exp(b2, z), G.inv(G.exp(y2, c)))];
+  }
+
+  function proveEq(domain: string, ctx: Uint8Array, b1: E, b2: E, y1: E, y2: E, x: bigint): EqProof {
+    const w = rnd();
+    const c = H(domain, ctx, [b1, b2, y1, y2, G.exp(b1, w), G.exp(b2, w)]);
+    return { c, z: mod(w + c * x) };
+  }
+  function verifyEq(domain: string, ctx: Uint8Array, b1: E, b2: E, y1: E, y2: E, p: EqProof): boolean {
+    if (!p || !scalarOk(p.c) || !scalarOk(p.z)) return false;
+    if (![b1, b2, y1, y2].every(G.valid)) return false;
+    const [A, B] = recommit(b1, b2, y1, y2, p.c, p.z);
+    return H(domain, ctx, [b1, b2, y1, y2, A, B]) === p.c;
+  }
+
+  // ── 키 ──
+  function keygen(ctx: Uint8Array) {
+    let x = rnd();
+    while (x === 0n) x = rnd();
+    const h = G.exp(G.g, x);
+    const w = rnd();
+    const c = H("pok", ctx, [h, G.exp(G.g, w)]);
+    return { x, h, pok: { c, z: mod(w + c * x) } as EqProof };
+  }
+  function verifyKey(ctx: Uint8Array, h: E, pok: EqProof): boolean {
+    if (!pok || !scalarOk(pok.c) || !scalarOk(pok.z) || !G.valid(h) || G.eq(h, G.id)) return false;
+    const A = G.mul(G.exp(G.g, pok.z), G.inv(G.exp(h, pok.c)));
+    return H("pok", ctx, [h, A]) === pok.c;
+  }
+  const combineKeys = (hs: E[]) => hs.reduce(G.mul, G.id);
+
+  // ── 암호화 ──
+  const encrypt = (h: E, m: bigint, r: bigint): Ct<E> => ({ a: G.exp(G.g, r), b: G.mul(G.exp(h, r), G.exp(G.g, m)) });
+  const addCt = (x: Ct<E>, y: Ct<E>): Ct<E> => ({ a: G.mul(x.a, y.a), b: G.mul(x.b, y.b) });
+  const zeroCt: Ct<E> = { a: G.id, b: G.id };
+
+  /** ct 가 0..max 중 하나를 암호화한다는 OR 증명 (참인 가지 하나 + 나머지는 시뮬레이션) */
+  function proveRange(ctx: Uint8Array, h: E, ct: Ct<E>, m: number, r: bigint, max: number): OrProof {
+    const c: bigint[] = [], z: bigint[] = [], commits: E[] = [];
+    let w = 0n;
+    for (let j = 0; j <= max; j++) {
+      const yj = G.mul(ct.b, G.inv(G.exp(G.g, BigInt(j))));
+      if (j === m) { w = rnd(); c.push(0n); z.push(0n); commits.push(G.exp(G.g, w), G.exp(h, w)); }
+      else { const cj = rnd(), zj = rnd(); c.push(cj); z.push(zj); commits.push(...recommit(G.g, h, ct.a, yj, cj, zj)); }
+    }
+    const total = H("range", ctx, [h, ct.a, ct.b, ...commits]);
+    c[m] = mod(total - c.reduce((s, v) => s + v, 0n));
+    z[m] = mod(w + c[m] * r);
+    return { c, z };
+  }
+  function verifyRange(ctx: Uint8Array, h: E, ct: Ct<E>, p: OrProof, max: number): boolean {
+    if (!p || !Array.isArray(p.c) || !Array.isArray(p.z) || p.c.length !== max + 1 || p.z.length !== max + 1) return false;
+    if (![...p.c, ...p.z].every(scalarOk) || ![h, ct?.a, ct?.b].every(G.valid)) return false;
+    const commits: E[] = [];
+    for (let j = 0; j <= max; j++) {
+      const yj = G.mul(ct.b, G.inv(G.exp(G.g, BigInt(j))));
+      commits.push(...recommit(G.g, h, ct.a, yj, p.c[j], p.z[j]));
+    }
+    return H("range", ctx, [h, ct.a, ct.b, ...commits]) === mod(p.c.reduce((s, v) => s + v, 0n));
+  }
+
+  // ── 표 ──
+  /** 표의 문맥: 선거·문항·투표권 토큰·암호문 전체를 묶는다. 남의 표를 베끼거나 증명을 옮겨 붙일 수 없게 한다. */
+  function ballotCtx(base: Uint8Array, cts: Ct<E>[], i: number): Uint8Array {
+    const parts = [base, u32(cts.length), ...cts.flatMap((c) => [G.enc(c.a), G.enc(c.b)]), u32(i)];
+    const out = new Uint8Array(parts.reduce((n, p) => n + 4 + p.length, 0));
+    let o = 0;
+    for (const p of parts) { out.set(u32(p.length), o); out.set(p, o + 4); o += 4 + p.length; }
+    return out;
+  }
+
+  /** 선택지 n 개 중 choice 하나에 1, 나머지에 0. (기권은 별도 선택지로 둔다) */
+  function castBallotOpen(base: Uint8Array, h: E, n: number, choice: number): { ballot: Ballot<E>; rs: bigint[] } {
+    if (!(Number.isInteger(choice) && choice >= 0 && choice < n)) throw new Error("choice out of range");
+    const rs = Array.from({ length: n }, rnd);
+    const cts = rs.map((r, i) => encrypt(h, i === choice ? 1n : 0n, r));
+    const range = cts.map((ct, i) => proveRange(ballotCtx(base, cts, i), h, ct, i === choice ? 1 : 0, rs[i], 1));
+    const S = cts.reduce(addCt, zeroCt), R = mod(rs.reduce((s, v) => s + v, 0n));
+    const sum = proveEq("sum", ballotCtx(base, cts, n), G.g, h, S.a, G.mul(S.b, G.inv(G.g)), R);
+    return { ballot: { cts, range, sum }, rs };
+  }
+  const castBallot = (base: Uint8Array, h: E, n: number, choice: number): Ballot<E> => castBallotOpen(base, h, n, choice).ballot;
+
+  /** 제출 전 표 감사(Benaloh): 공개된 난수로 다시 암호화해, 암호문이 정말 그 선택인지 확인한다. */
+  function checkOpening(h: E, cts: Ct<E>[], choice: number, rs: bigint[]): boolean {
+    if (rs.length !== cts.length || !rs.every(scalarOk)) return false;
+    return cts.every((ct, i) => { const e = encrypt(h, i === choice ? 1n : 0n, rs[i]); return G.eq(e.a, ct.a) && G.eq(e.b, ct.b); });
+  }
+  function verifyBallot(base: Uint8Array, h: E, n: number, b: Ballot<E>): boolean {
+    if (!b || !Array.isArray(b.cts) || b.cts.length !== n || !Array.isArray(b.range) || b.range.length !== n) return false;
+    if (!b.cts.every((c) => c && G.valid(c.a) && G.valid(c.b))) return false;
+    for (let i = 0; i < n; i++) if (!verifyRange(ballotCtx(base, b.cts, i), h, b.cts[i], b.range[i], 1)) return false;
+    const S = b.cts.reduce(addCt, zeroCt);
+    return verifyEq("sum", ballotCtx(base, b.cts, n), G.g, h, S.a, G.mul(S.b, G.inv(G.g)), b.sum);
+  }
+
+  // ── 개표 ──
+  const aggregate = (ballots: Ballot<E>[], n: number): Ct<E>[] =>
+    Array.from({ length: n }, (_, i) => ballots.reduce((s, b) => addCt(s, b.cts[i]), zeroCt));
+
+  /** 개표 위원 한 명의 부분 복호화 d = a^x 와 그 증명 */
+  function partialDecrypt(ctx: Uint8Array, x: bigint, ct: Ct<E>): Share<E> {
+    const d = G.exp(ct.a, x);
+    return { d, proof: proveEq("dec", ctx, G.g, ct.a, G.exp(G.g, x), d, x) };
+  }
+  const verifyShare = (ctx: Uint8Array, hi: E, ct: Ct<E>, s: Share<E>) =>
+    !!s && G.valid(s.d) && verifyEq("dec", ctx, G.g, ct.a, hi, s.d, s.proof);
+
+  /** 모든 위원의 조각을 곱해 g^m 을 얻고, m 을 0..maxVotes 에서 찾는다. */
+  function combine(ct: Ct<E>, shares: E[], maxVotes: number): number {
+    const gm = G.mul(ct.b, G.inv(shares.reduce(G.mul, G.id)));
+    let acc = G.id;
+    for (let m = 0; m <= maxVotes; m++, acc = G.mul(acc, G.g)) if (G.eq(acc, gm)) return m;
+    throw new Error("합계가 범위를 벗어났습니다 (표 수보다 큼)");
+  }
+
+  return { G, H, recommit, proveEq, verifyEq, keygen, verifyKey, combineKeys, encrypt, addCt, proveRange, verifyRange,
+    ballotCtx, castBallot, castBallotOpen, checkOpening, verifyBallot, aggregate, partialDecrypt, verifyShare, combine };
+}
+
+function defaultRnd(q: bigint) {
+  return () => {
+    const b = new Uint8Array(64); // 64바이트를 뽑아 줄이므로 편향은 무시할 수 있다
+    globalThis.crypto.getRandomValues(b);
+    return BigInt("0x" + bytesToHex(b)) % q;
+  };
+}
