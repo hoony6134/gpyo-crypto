@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { simulate } from "./simulate.ts";
-import { auditBallot, castVote, checkBallot, electionKey, newToken, verifyBoard, type BoardJson } from "../src/board.ts";
+import { aggregateBoard, aggregateTrusted, auditBallot, castVote, checkBallot, checkTrusteeShares, electionKey, newToken, tallyFromAggregate, verifyBoard, type BoardJson } from "../src/board.ts";
 
 test("선거 전체: 발급 → 투표 → 게시판 → 개표 → 검증", async () => {
   const { doc, truth } = await simulate({ voters: 20, contests: [3, 2], revote: true });
@@ -37,4 +37,14 @@ test("제출 전 감사: 표가 정말 내가 고른 선택을 담고 있는지 
   assert.equal(auditBallot(e, v.ballot, [2, 1], v.opening), false);
   checkBallot(e, electionKey(e).h, token, v.ballot);
   assert.throws(() => checkBallot(e, electionKey(e).h, newToken(), v.ballot)); // 다른 투표권으로는 무효
+});
+
+test("투표함용 빠른 경로: 받을 때 검증한 표로 만든 합계가 전체 검증 경로와 같다", async () => {
+  const { doc, truth } = await simulate({ voters: 12, contests: [3, 2], revote: true });
+  const fast = aggregateTrusted(doc.election, doc.entries), full = aggregateBoard(doc);
+  assert.equal(JSON.stringify(fast.agg.map((r) => r.map((c) => [c.a.toHex(), c.b.toHex()]))), JSON.stringify(full.map((r) => r.map((c) => [c.a.toHex(), c.b.toHex()]))));
+  assert.deepEqual(tallyFromAggregate(doc.election, fast.agg, doc.tally!.decryptions, fast.counted), truth);
+  const t0 = doc.election.contests.map((c, k) => c.options.map((_, o) => doc.tally!.decryptions[k][o][0]));
+  checkTrusteeShares(doc.election, fast.agg, 0, t0);
+  assert.throws(() => checkTrusteeShares(doc.election, fast.agg, 1, t0)); // 다른 위원의 조각으로는 통과하지 못함
 });

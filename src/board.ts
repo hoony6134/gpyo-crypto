@@ -159,27 +159,56 @@ export function assembleTally(doc: BoardJson, perTrustee: ShareJson[][][]): Tall
   return { decryptions, counts };
 }
 
+/**
+ * [투표함] 이미 받을 때 검증해 둔 표들로 합친 암호문을 만든다. 증명·서명·체인은 다시 확인하지 않는다.
+ * 게시판 전체를 매번 다시 검증하지 않고 부분 복호화를 확인하려는 투표함 전용이다. 남이 준 기록에는 aggregateBoard 를 쓴다.
+ */
+export function aggregateTrusted(e: ElectionJson, entries: Pick<EntryJson, "token" | "revision" | "ballot">[]): { agg: Ct<Pt>[][]; counted: number } {
+  const last = new Map<string, { rev: number; ballot: string }>();
+  for (const en of entries) { const s = last.get(en.token); if (!s || en.revision > s.rev) last.set(en.token, { rev: en.revision, ballot: en.ballot }); }
+  const bs = [...last.values()].map((v) => parseBallot(e, v.ballot));
+  return { agg: e.contests.map((c, k) => S.aggregate(bs.map((b) => b[k]), c.options.length)), counted: bs.length };
+}
+
+/** 위원 한 명의 부분 복호화 [문항][선택지] 를 합친 암호문에 대해 확인한다. 틀리면 예외. */
+export function checkTrusteeShares(e: ElectionJson, agg: Ct<Pt>[][], trustee: number, shares: ShareJson[][]): Pt[][] {
+  const { hs } = electionKey(e);
+  if (!Number.isInteger(trustee) || trustee < 0 || trustee >= hs.length) throw new Error("위원 번호");
+  if (!Array.isArray(shares) || shares.length !== agg.length) throw new Error("문항 수");
+  return agg.map((row, k) => {
+    if (!Array.isArray(shares[k]) || shares[k].length !== row.length) throw new Error("선택지 수");
+    return row.map((ct, o) => {
+      const s = shares[k][o];
+      const d = parseP(s.d), proof: EqProof = { c: parseS(s.proof.c), z: parseS(s.proof.z) };
+      if (!S.verifyShare(decCtx(e.id, k, o, trustee), hs[trustee], ct, { d, proof })) throw new Error(`문항 ${k} 선택지 ${o} 위원 ${trustee}: 복호화 증명`);
+      return d;
+    });
+  });
+}
+
+/** 합친 암호문과 위원 전원의 부분 복호화로 득표를 낸다. decryptions 는 [문항][선택지][위원]. */
+export function tallyFromAggregate(e: ElectionJson, agg: Ct<Pt>[][], decryptions: ShareJson[][][], counted: number): number[][] {
+  const n = e.trustees.length;
+  const perTrustee = Array.from({ length: n }, (_, t) =>
+    checkTrusteeShares(e, agg, t, agg.map((row, k) => row.map((_, o) => {
+      if (decryptions[k]?.[o]?.length !== n) throw new Error("조각 수");
+      return decryptions[k][o][t];
+    }))));
+  return agg.map((row, k) => {
+    const r = row.map((ct, o) => S.combine(ct, perTrustee.map((p) => p[k][o]), counted));
+    if (r.reduce((a, b) => a + b, 0) !== counted) throw new Error(`문항 ${k}: 득표 합 ≠ 표 수`);
+    return r;
+  });
+}
+
 /** [누구나] 게시판 전체 검증. 성공하면 [문항][선택지] 득표를 돌려주고, 하나라도 틀리면 예외. */
 export function verifyBoard(doc: BoardJson, skipCountCheck = false): number[][] {
   if (doc.format !== "gpyo-board/v1") throw new Error("형식");
-  const e = doc.election, { hs } = electionKey(e);
+  const e = doc.election;
   const counted = countedBallots(doc);
   if (!doc.tally) throw new Error("아직 개표되지 않았습니다");
   const agg = e.contests.map((c, k) => S.aggregate(counted.map((bs) => bs[k]), c.options.length));
-  const counts = agg.map((row, k) => {
-    const r = row.map((ct, o) => {
-      const shares = doc.tally!.decryptions[k][o];
-      if (shares.length !== hs.length) throw new Error("조각 수");
-      const ds = shares.map((s, t) => {
-        const d = parseP(s.d), proof: EqProof = { c: parseS(s.proof.c), z: parseS(s.proof.z) };
-        if (!S.verifyShare(decCtx(e.id, k, o, t), hs[t], ct, { d, proof })) throw new Error(`문항 ${k} 선택지 ${o} 위원 ${t}: 복호화 증명`);
-        return d;
-      });
-      return S.combine(ct, ds, counted.length);
-    });
-    if (r.reduce((a, b) => a + b, 0) !== counted.length) throw new Error(`문항 ${k}: 득표 합 ≠ 표 수`);
-    return r;
-  });
+  const counts = tallyFromAggregate(e, agg, doc.tally.decryptions, counted.length);
   if (!skipCountCheck && JSON.stringify(counts) !== JSON.stringify(doc.tally.counts)) throw new Error("발표된 결과와 다시 계산한 결과가 다릅니다");
   return counts;
 }
