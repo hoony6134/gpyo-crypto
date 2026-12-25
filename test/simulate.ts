@@ -1,7 +1,23 @@
 // 선거 한 번을 처음부터 끝까지 흉내 낸다 (발급 서비스·유권자·투표함·개표 위원의 역할을 차례로 수행).
 import { blind, blindSign, finalize, generateIssuerKey } from "../src/token.ts";
-import { assembleTally, castVote, chainNext, choiceCell, contestShape, genesis, issuerKey, newToken, tokenMessage, trusteeDecrypt, trusteeKeygen,
+import { assembleTally, castVote, chainNext, choiceCell, contestShape, genesisOf, issuerKey, newToken, tokenMessage, trusteeDecrypt, trusteeKeygen,
   type BoardJson, type Choice, type ContestJson, type ElectionJson } from "../src/board.ts";
+import { dkgAccept, dkgNew, dkgNewSecret, dkgStep, type KeygenJson } from "../src/dkg.ts";
+
+/**
+ * 키 생성 의식을 처음부터 끝까지 돌린다: 위원마다 "올릴 것이 있으면 올린다"를 되풀이하고, 투표함 역할은 dkgAccept 가 한다.
+ * order 는 한 바퀴 안에서 위원이 움직이는 순서 (며칠에 걸쳐 제각각 접속하는 것을 흉내 낸다).
+ */
+export function ceremony(id: string, t: number, n: number, o: { name?: string; secrets?: string[]; order?: number[] } = {}): { keygen: KeygenJson; secrets: string[] } {
+  const secrets = o.secrets ?? Array.from({ length: n }, dkgNewSecret);
+  let kg = dkgNew(t, n, o.name ?? "1");
+  for (let round = 0; round < 3; round++) for (const i of o.order ?? secrets.map((_, i) => i)) {
+    const step = dkgStep(id, kg, i, secrets[i]);
+    if (step.action === "key" || step.action === "deal" || step.action === "confirm") kg = dkgAccept(id, kg, { kind: step.action, trustee: i, record: step.record } as Parameters<typeof dkgAccept>[2]);
+    else if (step.action !== "wait" && step.action !== "done") throw new Error("의식이 중단됨: " + JSON.stringify(step));
+  }
+  return { keygen: kg, secrets };
+}
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 const pick = (n: number) => Number(crypto.getRandomValues(new Uint32Array(1))[0] % n);
@@ -21,20 +37,23 @@ function randomChoice(c: ContestJson): Choice {
   return out;
 }
 
-export async function simulate(o: { voters: number; contests: ContestSpec[]; revote: boolean; trustees?: number; id?: string }) {
+/** threshold 를 주면 문턱 방식: n 명이 키 생성 의식을 치르고, decryptors(기본: 앞의 t 명)만 개표에 참여한다. */
+export async function simulate(o: { voters: number; contests: ContestSpec[]; revote: boolean; trustees?: number; id?: string;
+  threshold?: { t: number; n: number; decryptors?: number[]; secrets?: string[] } }) {
   const id = o.id ?? "sim-" + hex(crypto.getRandomValues(new Uint8Array(4)));
   const sk = await generateIssuerKey(2048);
-  const keys = Array.from({ length: o.trustees ?? 3 }, (_, i) => trusteeKeygen(id, i));
+  const th = o.threshold, dkg = th ? ceremony(id, th.t, th.n, { secrets: th.secrets }) : null;
+  const keys = th ? [] : Array.from({ length: o.trustees ?? 3 }, (_, i) => trusteeKeygen(id, i));
   const election: ElectionJson = {
     id, title: "모의 선거", allowRevote: o.revote,
     contests: o.contests.map(contestOf),
     issuerKey: { n: sk.n.toString(16), e: sk.e.toString(16) },
-    trustees: keys.map((k) => k.pub),
+    ...(dkg ? { keygen: dkg.keygen } : { trustees: keys.map((k) => k.pub) }),
   };
   const doc: BoardJson = { format: "gpyo-board/v1", election, entries: [], tally: null };
   const truth = election.contests.map((c) => Array(contestShape(c).cells).fill(0) as number[]); // [문항][칸]
   const final: Choice[][] = []; // 유권자별로 마지막에 낸 선택
-  let prev = genesis(id);
+  let prev = genesisOf(election);
   const submit = (token: string, signature: string, revision: number, choices: Choice[]) => {
     const v = castVote(election, token, choices);
     prev = chainNext(prev, token, revision, v.receipt);
@@ -50,6 +69,7 @@ export async function simulate(o: { voters: number; contests: ContestSpec[]; rev
     choices.forEach((c, k) => truth[k][choiceCell(election.contests[k], c)]++);
     final.push(choices);
   }
-  doc.tally = assembleTally(doc, keys.map((k, i) => trusteeDecrypt(doc, i, k.x)));
-  return { doc, truth, final, keys };
+  const who = th ? th.decryptors ?? Array.from({ length: th.t }, (_, i) => i) : [];
+  doc.tally = dkg ? assembleTally(doc, who.map((i) => trusteeDecrypt(doc, i, dkg.secrets[i])), who) : assembleTally(doc, keys.map((k, i) => trusteeDecrypt(doc, i, k.x)));
+  return { doc, truth, final, keys, secrets: dkg?.secrets ?? [] };
 }

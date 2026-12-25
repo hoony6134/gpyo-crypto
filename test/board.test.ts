@@ -19,7 +19,7 @@ test("게시판 변조는 모두 거부", async () => {
     ["서명 없는 투표권", (d) => { d.entries[2] = { ...d.entries[2], token: newToken() }; }],
     ["결과 조작", (d) => { d.tally!.counts[0][0]++; d.tally!.counts[0][1]--; }],
     ["검증 코드 조작", (d) => { d.entries[3] = { ...d.entries[3], receipt: "00".repeat(32) }; }],
-    ["위원 키 바꿈", (d) => { d.election.trustees[0] = d.election.trustees[1]; }],
+    ["위원 키 바꿈", (d) => { d.election.trustees![0] = d.election.trustees![1]; }],
     ["표에 공백 추가(비표준 형태)", (d) => { d.entries[0] = { ...d.entries[0], ballot: d.entries[0].ballot.replace(",", ", ") }; }],
   ];
   for (const [name, f] of cases) {

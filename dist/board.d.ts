@@ -1,10 +1,9 @@
 import { type RistrettoPoint as Pt } from "./group.ts";
 import { type Ballot, type Ct } from "./scheme.ts";
 import { type IssuerPublic } from "./token.ts";
-export type ProofJson = {
-    c: string;
-    z: string;
-};
+import { type ProofJson } from "./codec.ts";
+import { type KeygenJson } from "./dkg.ts";
+export type { ProofJson };
 export type TrusteeJson = {
     h: string;
     pok: ProofJson;
@@ -31,7 +30,8 @@ export type ElectionJson = {
         n: string;
         e: string;
     };
-    trustees: TrusteeJson[];
+    trustees?: TrusteeJson[];
+    keygen?: KeygenJson;
     allowRevote: boolean;
 };
 export type EntryJson = {
@@ -46,7 +46,9 @@ export type ShareJson = {
     d: string;
     proof: ProofJson;
 };
+/** decryptions 는 [문항][칸][위원]. 문턱 방식에서는 trustees 에 복호화에 참여한 위원 번호를 오름차순으로 적고, 조각도 그 순서로 놓는다. */
 export type TallyJson = {
+    trustees?: number[];
     decryptions: ShareJson[][][];
     counts: number[][];
 };
@@ -57,11 +59,11 @@ export type BoardJson = {
     tally: TallyJson | null;
 };
 export declare const trusteeCtx: (id: string, i: number) => Uint8Array<ArrayBuffer>;
-export declare const ballotBase: (id: string, contest: number, token: string) => Uint8Array<ArrayBuffer>;
-export declare const rankedBase: (id: string, contest: number, token: string, options: number, depth: number, blank: boolean) => Uint8Array<ArrayBuffer>;
-export declare const decCtx: (id: string, contest: number, option: number, trustee: number) => Uint8Array<ArrayBuffer>;
+export declare const ballotBase: (id: string, contest: number, token: string, tag?: string) => Uint8Array<ArrayBuffer>;
+export declare const rankedBase: (id: string, contest: number, token: string, options: number, depth: number, blank: boolean, tag?: string) => Uint8Array<ArrayBuffer>;
+export declare const decCtx: (id: string, contest: number, option: number, trustee: number, tag?: string) => Uint8Array<ArrayBuffer>;
 export declare const tokenMessage: (id: string, token: string) => Uint8Array<ArrayBuffer>;
-export declare const genesis: (id: string) => string;
+export declare const genesis: (id: string, tag?: string) => string;
 export declare const receiptOf: (ballot: string) => string;
 export declare const chainNext: (prev: string, token: string, revision: number, receipt: string) => string;
 export declare const issuerKey: (e: ElectionJson) => IssuerPublic;
@@ -71,11 +73,30 @@ export declare function trusteeKeygen(electionId: string, index: number): {
     x: string;
     pub: TrusteeJson;
 };
-/** 위원 공개키의 증명을 모두 확인하고 선거 공개키를 계산한다. */
+/** 키 방식. 전원 방식이면 t = n. keygen 이 있으면 문턱 방식이고, 그때 trustees 가 함께 있으면 거부한다. */
+export declare function keyMode(e: ElectionJson): {
+    mode: "all" | "threshold";
+    t: number;
+    n: number;
+};
+/** 키 꼬리표: 전원 방식은 "", 문턱 방식은 "|threshold|<t>|<n>|<R2>" (R2 = 키 생성 의식의 기록 해시). 서명·증명은 electionKey 가 확인한다. */
+export declare function keyTag(e: ElectionJson): string;
+/** 이 선거의 체인 시작값. 투표함은 genesis(id) 대신 이것을 써야 한다 (문턱 방식에서는 값이 다르다). */
+export declare const genesisOf: (e: ElectionJson) => string;
+/** 개표에 필요한 위원 수: 전원 방식은 n, 문턱 방식은 t */
+export declare const decryptionsRequired: (e: ElectionJson) => number;
+/**
+ * 키 기록의 증명을 모두 확인하고 선거 공개키 h 와 위원별 검증 키 hs 를 계산한다.
+ * 전원 방식: hs = 위원 공개키, h = ∏ hs. 문턱 방식: 키 생성 의식을 처음부터 검증하고 커밋에서 h 와 hs 를 유도한다.
+ */
 export declare function electionKey(e: ElectionJson): {
     h: Pt;
     hs: Pt[];
 };
+/** 선거 공개키 (16진). 유권자에게 보여 줄 키 지문으로 쓸 수 있다. */
+export declare const electionPublicKey: (e: ElectionJson) => string;
+/** 위원별 검증 키 (16진). 문턱 방식에서는 누구나 공개된 커밋에서 계산한다. */
+export declare const trusteeVerificationKeys: (e: ElectionJson) => string[];
 /** 순위 선택 문항 하나의 칸 수 상한. 넘으면 선거를 만들 수 없다 (후보가 많으면 섞음 방식이 필요하다). */
 export declare const MAX_RANKED_CELLS = 256;
 /**
@@ -118,10 +139,17 @@ export declare function checkToken(e: ElectionJson, token: string, signature: st
 /** 집계에 들어가는 표를 고른다: 토큰마다 마지막 revision 하나. 체인·서명·증명을 모두 확인한다. */
 export declare function countedBallots(doc: BoardJson): Ballot<Pt>[][];
 export declare function aggregateBoard(doc: BoardJson): Ct<Pt>[][];
-/** [개표 위원의 기기] 합친 암호문에 대한 자기 몫의 부분 복호화. 결과는 [문항][선택지]. */
-export declare function trusteeDecrypt(doc: BoardJson, index: number, x: string): ShareJson[][];
-/** 위원별 결과 [위원][문항][선택지] 를 게시판 형식 [문항][선택지][위원] 으로 묶고 합계를 낸다. */
-export declare function assembleTally(doc: BoardJson, perTrustee: ShareJson[][][]): TallyJson;
+/**
+ * [개표 위원의 기기] 합친 암호문에 대한 자기 몫의 부분 복호화. 결과는 [문항][칸]. 게시판 전체를 먼저 검증한다.
+ * secret: 전원 방식에서는 trusteeKeygen 의 x, 문턱 방식에서는 키 생성 의식에 쓴 32바이트 비밀 (복호화 몫은 기록에서 다시 계산한다).
+ */
+export declare function trusteeDecrypt(doc: BoardJson, index: number, secret: string): ShareJson[][];
+export declare const partialDecrypt: typeof trusteeDecrypt;
+/**
+ * 위원별 결과 [위원][문항][칸] 를 게시판 형식 [문항][칸][위원] 으로 묶고 합계를 낸다.
+ * 문턱 방식에서는 trustees 에 perTrustee 와 같은 순서로 위원 번호를 적는다 (오름차순, t 명 이상).
+ */
+export declare function assembleTally(doc: BoardJson, perTrustee: ShareJson[][][], trustees?: number[]): TallyJson;
 /**
  * [투표함] 이미 받을 때 검증해 둔 표들로 합친 암호문을 만든다. 증명·서명·체인은 다시 확인하지 않는다.
  * 게시판 전체를 매번 다시 검증하지 않고 부분 복호화를 확인하려는 투표함 전용이다. 남이 준 기록에는 aggregateBoard 를 쓴다.
@@ -132,8 +160,15 @@ export declare function aggregateTrusted(e: ElectionJson, entries: Pick<EntryJso
 };
 /** 위원 한 명의 부분 복호화 [문항][선택지] 를 합친 암호문에 대해 확인한다. 틀리면 예외. */
 export declare function checkTrusteeShares(e: ElectionJson, agg: Ct<Pt>[][], trustee: number, shares: ShareJson[][]): Pt[][];
-/** 합친 암호문과 위원 전원의 부분 복호화로 득표를 낸다. decryptions 는 [문항][선택지][위원]. */
-export declare function tallyFromAggregate(e: ElectionJson, agg: Ct<Pt>[][], decryptions: ShareJson[][][], counted: number): number[][];
+export declare const checkPartial: typeof checkTrusteeShares;
+/** 문턱 방식의 개표에 참여한 위원 목록을 확인한다: 범위 안의 번호가 오름차순으로(겹치지 않게) t 개 이상. */
+export declare function checkTallyTrustees(e: ElectionJson, trustees: unknown): number[];
+/**
+ * 합친 암호문과 부분 복호화로 득표를 낸다. decryptions 는 [문항][칸][위원].
+ * 전원 방식: 위원 전원의 조각이 위원 번호 순서로 있어야 한다 (trustees 는 비운다).
+ * 문턱 방식: trustees 에 적힌 위원(t 명 이상)의 조각이 그 순서로 있어야 하고, 모두 확인한 뒤 Lagrange 계수로 합친다.
+ */
+export declare function tallyFromAggregate(e: ElectionJson, agg: Ct<Pt>[][], decryptions: ShareJson[][][], counted: number, trustees?: number[]): number[][];
 /** [누구나] 게시판 전체 검증. 성공하면 [문항][칸] 득표를 돌려주고 (순위 선택 문항은 조합별 표 수, rankedTuples 순서), 하나라도 틀리면 예외. */
 export declare function verifyBoard(doc: BoardJson, skipCountCheck?: boolean): number[][];
 export type RankedRound = {

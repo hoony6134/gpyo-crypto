@@ -2,31 +2,18 @@
 // 웹(표 만들기), 투표함(표 받기), 검증 도구가 모두 이 파일의 함수를 쓴다.
 // 형식 명세는 PROTOCOL.md. 독립 검증기(gpyo-verify)는 이 코드를 쓰지 않고 명세만 보고 따로 구현한다.
 import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { ristretto as G } from "./group.js";
-import { scheme } from "./scheme.js";
 import { verifySig } from "./token.js";
-const S = scheme(G);
-const te = new TextEncoder();
-const HEX = /^[0-9a-f]*$/;
-const hex = bytesToHex;
-const unhex = (s, len) => {
-    if (typeof s !== "string" || !HEX.test(s) || s.length % 2 || (len !== undefined && s.length !== len * 2))
-        throw new Error("hex");
-    return hexToBytes(s);
-};
-const hexS = (x) => x.toString(16).padStart(64, "0");
-const parseS = (s) => { const x = BigInt("0x" + hex(unhex(s, 32))); if (x >= G.q)
-    throw new Error("scalar"); return x; };
-const hexP = (p) => hex(G.enc(p));
-const parseP = (s) => G.dec(unhex(s, 32));
+import { S, hex, hexP, hexS, parseP, parseS, te, unhex } from "./codec.js";
+import { dkgSecretShare, thresholdKey, transcriptHash } from "./dkg.js";
 // ── 문맥 문자열 ──
+// tag 는 키 꼬리표(keyTag)다. 전원 방식에서는 빈 문자열이라 이전과 한 바이트도 다르지 않고,
+// 문턱 방식에서는 "|threshold|<t>|<n>|<R2>" 가 붙어 표·복호화 증명·체인이 그 키 생성 의식에 묶인다.
 export const trusteeCtx = (id, i) => te.encode(`gpyo/trustee|${id}|${i}`);
-export const ballotBase = (id, contest, token) => te.encode(`gpyo/ballot|${id}|${contest}|${token}`);
-export const rankedBase = (id, contest, token, options, depth, blank) => te.encode(`gpyo/ranked|${id}|${contest}|${token}|${options}|${depth}|${blank ? 1 : 0}`);
-export const decCtx = (id, contest, option, trustee) => te.encode(`gpyo/dec|${id}|${contest}|${option}|${trustee}`);
+export const ballotBase = (id, contest, token, tag = "") => te.encode(`gpyo/ballot|${id}|${contest}|${token}${tag}`);
+export const rankedBase = (id, contest, token, options, depth, blank, tag = "") => te.encode(`gpyo/ranked|${id}|${contest}|${token}|${options}|${depth}|${blank ? 1 : 0}${tag}`);
+export const decCtx = (id, contest, option, trustee, tag = "") => te.encode(`gpyo/dec|${id}|${contest}|${option}|${trustee}${tag}`);
 export const tokenMessage = (id, token) => te.encode(`gpyo/token|${id}|${token}`);
-export const genesis = (id) => hex(sha256(te.encode(`gpyo/chain|${id}`)));
+export const genesis = (id, tag = "") => hex(sha256(te.encode(`gpyo/chain|${id}${tag}`)));
 export const receiptOf = (ballot) => hex(sha256(te.encode(ballot)));
 export const chainNext = (prev, token, revision, receipt) => hex(sha256(te.encode(`${prev}|${token}|${revision}|${receipt}`)));
 export const issuerKey = (e) => ({ n: BigInt("0x" + e.issuerKey.n), e: BigInt("0x" + e.issuerKey.e) });
@@ -37,8 +24,42 @@ export function trusteeKeygen(electionId, index) {
     const k = S.keygen(trusteeCtx(electionId, index));
     return { x: hexS(k.x), pub: { h: hexP(k.h), pok: { c: hexS(k.pok.c), z: hexS(k.pok.z) } } };
 }
-/** 위원 공개키의 증명을 모두 확인하고 선거 공개키를 계산한다. */
+/** 키 방식. 전원 방식이면 t = n. keygen 이 있으면 문턱 방식이고, 그때 trustees 가 함께 있으면 거부한다. */
+export function keyMode(e) {
+    if (e.keygen !== undefined) {
+        if (e.trustees !== undefined)
+            throw new Error("trustees 와 keygen 을 함께 쓸 수 없습니다");
+        transcriptHash(e.id, e.keygen); // 형식 확인
+        return { mode: "threshold", t: e.keygen.t, n: e.keygen.n };
+    }
+    if (!Array.isArray(e.trustees) || e.trustees.length < 1)
+        throw new Error("개표 위원이 없습니다");
+    return { mode: "all", t: e.trustees.length, n: e.trustees.length };
+}
+/** 키 꼬리표: 전원 방식은 "", 문턱 방식은 "|threshold|<t>|<n>|<R2>" (R2 = 키 생성 의식의 기록 해시). 서명·증명은 electionKey 가 확인한다. */
+export function keyTag(e) {
+    const m = keyMode(e);
+    return m.mode === "all" ? "" : `|threshold|${m.t}|${m.n}|${transcriptHash(e.id, e.keygen)}`;
+}
+/** 이 선거의 체인 시작값. 투표함은 genesis(id) 대신 이것을 써야 한다 (문턱 방식에서는 값이 다르다). */
+export const genesisOf = (e) => genesis(e.id, keyTag(e));
+/** 개표에 필요한 위원 수: 전원 방식은 n, 문턱 방식은 t */
+export const decryptionsRequired = (e) => keyMode(e).t;
+let verified;
+/**
+ * 키 기록의 증명을 모두 확인하고 선거 공개키 h 와 위원별 검증 키 hs 를 계산한다.
+ * 전원 방식: hs = 위원 공개키, h = ∏ hs. 문턱 방식: 키 생성 의식을 처음부터 검증하고 커밋에서 h 와 hs 를 유도한다.
+ */
 export function electionKey(e) {
+    if (keyMode(e).mode === "threshold") {
+        // 의식 전체의 검증은 표 한 장의 검증보다 훨씬 무겁다. 마지막으로 검증한 기록을 내용으로 기억해 둔다 (객체가 아니라 내용이 같아야 한다).
+        const text = JSON.stringify([e.id, e.keygen]);
+        if (verified?.text !== text) {
+            const k = thresholdKey(e.id, e.keygen);
+            verified = { text, h: k.h, hs: k.hs };
+        }
+        return { h: verified.h, hs: [...verified.hs] };
+    }
     if (!Array.isArray(e.trustees) || e.trustees.length < 1)
         throw new Error("개표 위원이 없습니다");
     const hs = e.trustees.map((t, i) => {
@@ -49,6 +70,10 @@ export function electionKey(e) {
     });
     return { h: S.combineKeys(hs), hs };
 }
+/** 선거 공개키 (16진). 유권자에게 보여 줄 키 지문으로 쓸 수 있다. */
+export const electionPublicKey = (e) => hexP(electionKey(e).h);
+/** 위원별 검증 키 (16진). 문턱 방식에서는 누구나 공개된 커밋에서 계산한다. */
+export const trusteeVerificationKeys = (e) => electionKey(e).hs.map(hexP);
 // ── 문항의 모양 ──
 /** 순위 선택 문항 하나의 칸 수 상한. 넘으면 선거를 만들 수 없다 (후보가 많으면 섞음 방식이 필요하다). */
 export const MAX_RANKED_CELLS = 256;
@@ -95,8 +120,8 @@ export function contestShape(c) {
 }
 /** 증명의 문맥 바탕. 순위 선택은 영역 이름이 다르고 조합을 정하는 값(선택지 수·순위 수·기권 허용)이 함께 묶인다. */
 export function contestBase(e, contest, token) {
-    const s = contestShape(e.contests[contest]);
-    return s.ranked ? rankedBase(e.id, contest, token, s.options, s.depth, s.blank) : ballotBase(e.id, contest, token);
+    const s = contestShape(e.contests[contest]), tag = keyTag(e);
+    return s.ranked ? rankedBase(e.id, contest, token, s.options, s.depth, s.blank, tag) : ballotBase(e.id, contest, token, tag);
 }
 /** 유권자의 선택을 칸 번호로 바꾼다. 단일 선택은 선택지 번호, 순위 선택은 [1순위, 2순위, …] (뒤 순위는 생략 가능). */
 export function choiceCell(c, choice) {
@@ -185,7 +210,7 @@ export function checkToken(e, token, signature) {
 export function countedBallots(doc) {
     const e = doc.election, { h } = electionKey(e);
     const last = new Map();
-    let prev = genesis(e.id);
+    let prev = genesisOf(e);
     doc.entries.forEach((en, i) => {
         if (!checkToken(e, en.token, en.signature))
             throw new Error(`기록 ${i}: 투표권 서명`);
@@ -208,19 +233,28 @@ export function aggregateBoard(doc) {
     const counted = countedBallots(doc);
     return doc.election.contests.map((c, k) => S.aggregate(counted.map((bs) => bs[k]), contestShape(c).cells));
 }
-/** [개표 위원의 기기] 합친 암호문에 대한 자기 몫의 부분 복호화. 결과는 [문항][선택지]. */
-export function trusteeDecrypt(doc, index, x) {
-    const xi = parseS(x);
+/**
+ * [개표 위원의 기기] 합친 암호문에 대한 자기 몫의 부분 복호화. 결과는 [문항][칸]. 게시판 전체를 먼저 검증한다.
+ * secret: 전원 방식에서는 trusteeKeygen 의 x, 문턱 방식에서는 키 생성 의식에 쓴 32바이트 비밀 (복호화 몫은 기록에서 다시 계산한다).
+ */
+export function trusteeDecrypt(doc, index, secret) {
+    const e = doc.election, tag = keyTag(e);
+    const xi = parseS(e.keygen ? dkgSecretShare(e.id, e.keygen, index, secret) : secret);
     return aggregateBoard(doc).map((row, k) => row.map((ct, o) => {
-        const s = S.partialDecrypt(decCtx(doc.election.id, k, o, index), xi, ct);
+        const s = S.partialDecrypt(decCtx(e.id, k, o, index, tag), xi, ct);
         return { d: hexP(s.d), proof: { c: hexS(s.proof.c), z: hexS(s.proof.z) } };
     }));
 }
-/** 위원별 결과 [위원][문항][선택지] 를 게시판 형식 [문항][선택지][위원] 으로 묶고 합계를 낸다. */
-export function assembleTally(doc, perTrustee) {
+export const partialDecrypt = trusteeDecrypt;
+/**
+ * 위원별 결과 [위원][문항][칸] 를 게시판 형식 [문항][칸][위원] 으로 묶고 합계를 낸다.
+ * 문턱 방식에서는 trustees 에 perTrustee 와 같은 순서로 위원 번호를 적는다 (오름차순, t 명 이상).
+ */
+export function assembleTally(doc, perTrustee, trustees) {
     const decryptions = doc.election.contests.map((c, k) => Array.from({ length: contestShape(c).cells }, (_, o) => perTrustee.map((t) => t[k][o])));
-    const counts = verifyBoard({ ...doc, tally: { decryptions, counts: [] } }, true);
-    return { decryptions, counts };
+    const head = trustees === undefined ? {} : { trustees };
+    const counts = verifyBoard({ ...doc, tally: { ...head, decryptions, counts: [] } }, true);
+    return { ...head, decryptions, counts };
 }
 /**
  * [투표함] 이미 받을 때 검증해 둔 표들로 합친 암호문을 만든다. 증명·서명·체인은 다시 확인하지 않는다.
@@ -238,7 +272,10 @@ export function aggregateTrusted(e, entries) {
 }
 /** 위원 한 명의 부분 복호화 [문항][선택지] 를 합친 암호문에 대해 확인한다. 틀리면 예외. */
 export function checkTrusteeShares(e, agg, trustee, shares) {
-    const { hs } = electionKey(e);
+    return checkSharesWith(e, electionKey(e).hs, keyTag(e), agg, trustee, shares);
+}
+export const checkPartial = checkTrusteeShares;
+function checkSharesWith(e, hs, tag, agg, trustee, shares) {
     if (!Number.isInteger(trustee) || trustee < 0 || trustee >= hs.length)
         throw new Error("위원 번호");
     if (!Array.isArray(shares) || shares.length !== agg.length)
@@ -249,23 +286,42 @@ export function checkTrusteeShares(e, agg, trustee, shares) {
         return row.map((ct, o) => {
             const s = shares[k][o];
             const d = parseP(s.d), proof = { c: parseS(s.proof.c), z: parseS(s.proof.z) };
-            if (!S.verifyShare(decCtx(e.id, k, o, trustee), hs[trustee], ct, { d, proof }))
+            if (!S.verifyShare(decCtx(e.id, k, o, trustee, tag), hs[trustee], ct, { d, proof }))
                 throw new Error(`문항 ${k} 선택지 ${o} 위원 ${trustee}: 복호화 증명`);
             return d;
         });
     });
 }
-/** 합친 암호문과 위원 전원의 부분 복호화로 득표를 낸다. decryptions 는 [문항][선택지][위원]. */
-export function tallyFromAggregate(e, agg, decryptions, counted) {
-    const n = e.trustees.length;
-    const perTrustee = Array.from({ length: n }, (_, t) => checkTrusteeShares(e, agg, t, agg.map((row, k) => row.map((_, o) => {
-        if (decryptions[k]?.[o]?.length !== n)
+/** 문턱 방식의 개표에 참여한 위원 목록을 확인한다: 범위 안의 번호가 오름차순으로(겹치지 않게) t 개 이상. */
+export function checkTallyTrustees(e, trustees) {
+    const { mode, t, n } = keyMode(e);
+    if (mode === "all")
+        throw new Error("전원 방식의 개표에는 위원 목록을 적지 않습니다");
+    if (!Array.isArray(trustees) || !trustees.every((j, p) => Number.isInteger(j) && j >= 0 && j < n && (p === 0 || j > trustees[p - 1])))
+        throw new Error("위원 목록: 범위 안의 번호를 겹치지 않게 오름차순으로 적어야 합니다");
+    if (trustees.length < t)
+        throw new Error(`위원 수 부족: ${trustees.length}명으로는 복호화할 수 없습니다 (문턱 ${t})`);
+    return trustees;
+}
+/**
+ * 합친 암호문과 부분 복호화로 득표를 낸다. decryptions 는 [문항][칸][위원].
+ * 전원 방식: 위원 전원의 조각이 위원 번호 순서로 있어야 한다 (trustees 는 비운다).
+ * 문턱 방식: trustees 에 적힌 위원(t 명 이상)의 조각이 그 순서로 있어야 하고, 모두 확인한 뒤 Lagrange 계수로 합친다.
+ */
+export function tallyFromAggregate(e, agg, decryptions, counted, trustees) {
+    const { mode, n } = keyMode(e), { hs } = electionKey(e), tag = keyTag(e);
+    if (mode === "all" && trustees !== undefined)
+        throw new Error("전원 방식의 개표에는 위원 목록을 적지 않습니다");
+    const who = mode === "all" ? Array.from({ length: n }, (_, t) => t) : checkTallyTrustees(e, trustees);
+    const weights = mode === "all" ? undefined : S.thresholdWeights(who.map((j) => BigInt(j + 1)), keyMode(e).t);
+    const perTrustee = who.map((t, pos) => checkSharesWith(e, hs, tag, agg, t, agg.map((row, k) => row.map((_, o) => {
+        if (decryptions[k]?.[o]?.length !== who.length)
             throw new Error("조각 수");
-        return decryptions[k][o][t];
+        return decryptions[k][o][pos];
     }))));
     const dlog = S.dlogTable(counted); // g^0..g^표 수 를 한 번만 만든다
     return agg.map((row, k) => {
-        const r = row.map((ct, o) => S.combine(ct, perTrustee.map((p) => p[k][o]), dlog));
+        const r = row.map((ct, o) => S.combine(ct, perTrustee.map((p) => p[k][o]), dlog, weights));
         if (r.reduce((a, b) => a + b, 0) !== counted)
             throw new Error(`문항 ${k}: 득표 합 ≠ 표 수`);
         return r;
@@ -280,7 +336,7 @@ export function verifyBoard(doc, skipCountCheck = false) {
     if (!doc.tally)
         throw new Error("아직 개표되지 않았습니다");
     const agg = e.contests.map((c, k) => S.aggregate(counted.map((bs) => bs[k]), contestShape(c).cells));
-    const counts = tallyFromAggregate(e, agg, doc.tally.decryptions, counted.length);
+    const counts = tallyFromAggregate(e, agg, doc.tally.decryptions, counted.length, doc.tally.trustees);
     if (!skipCountCheck && JSON.stringify(counts) !== JSON.stringify(doc.tally.counts))
         throw new Error("발표된 결과와 다시 계산한 결과가 다릅니다");
     return counts;
