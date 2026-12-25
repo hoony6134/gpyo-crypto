@@ -139,11 +139,19 @@ export declare function checkToken(e: ElectionJson, token: string, signature: st
 /** 집계에 들어가는 표를 고른다: 토큰마다 마지막 revision 하나. 체인·서명·증명을 모두 확인한다. */
 export declare function countedBallots(doc: BoardJson): Ballot<Pt>[][];
 export declare function aggregateBoard(doc: BoardJson): Ct<Pt>[][];
+/** 게시판의 머리: 기록 수와 마지막 체인 해시 (기록이 없으면 체인의 시작값). 검증은 하지 않는다. */
+export type BoardHead = {
+    entries: number;
+    head: string;
+};
+export declare function boardHead(doc: BoardJson): BoardHead;
 /**
  * [개표 위원의 기기] 합친 암호문에 대한 자기 몫의 부분 복호화. 결과는 [문항][칸]. 게시판 전체를 먼저 검증한다.
  * secret: 전원 방식에서는 trusteeKeygen 의 x, 문턱 방식에서는 키 생성 의식에 쓴 32바이트 비밀 (복호화 몫은 기록에서 다시 계산한다).
+ * expected: 공고된 게시판의 머리(기록 수와 마지막 체인 해시). 주면 받은 게시판이 그것과 다를 때 복호화하지 않는다.
+ * 문턱 방식의 위원 프로그램은 반드시 넘겨야 한다 (PROTOCOL.md 10.2절): 투표함이 일부만 담은 게시판을 주고 복호화를 받아 가지 못하게 한다.
  */
-export declare function trusteeDecrypt(doc: BoardJson, index: number, secret: string): ShareJson[][];
+export declare function trusteeDecrypt(doc: BoardJson, index: number, secret: string, expected?: BoardHead): ShareJson[][];
 export declare const partialDecrypt: typeof trusteeDecrypt;
 /**
  * 위원별 결과 [위원][문항][칸] 를 게시판 형식 [문항][칸][위원] 으로 묶고 합계를 낸다.

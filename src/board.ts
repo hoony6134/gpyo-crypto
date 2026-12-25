@@ -244,14 +244,30 @@ export function aggregateBoard(doc: BoardJson): Ct<Pt>[][] {
   return doc.election.contests.map((c, k) => S.aggregate(counted.map((bs) => bs[k]), contestShape(c).cells));
 }
 
+/** 게시판의 머리: 기록 수와 마지막 체인 해시 (기록이 없으면 체인의 시작값). 검증은 하지 않는다. */
+export type BoardHead = { entries: number; head: string };
+export function boardHead(doc: BoardJson): BoardHead {
+  const n = doc.entries.length;
+  return { entries: n, head: n ? doc.entries[n - 1].chainHash : genesisOf(doc.election) };
+}
+
 /**
  * [개표 위원의 기기] 합친 암호문에 대한 자기 몫의 부분 복호화. 결과는 [문항][칸]. 게시판 전체를 먼저 검증한다.
  * secret: 전원 방식에서는 trusteeKeygen 의 x, 문턱 방식에서는 키 생성 의식에 쓴 32바이트 비밀 (복호화 몫은 기록에서 다시 계산한다).
+ * expected: 공고된 게시판의 머리(기록 수와 마지막 체인 해시). 주면 받은 게시판이 그것과 다를 때 복호화하지 않는다.
+ * 문턱 방식의 위원 프로그램은 반드시 넘겨야 한다 (PROTOCOL.md 10.2절): 투표함이 일부만 담은 게시판을 주고 복호화를 받아 가지 못하게 한다.
  */
-export function trusteeDecrypt(doc: BoardJson, index: number, secret: string): ShareJson[][] {
+export function trusteeDecrypt(doc: BoardJson, index: number, secret: string, expected?: BoardHead): ShareJson[][] {
   const e = doc.election, tag = keyTag(e);
+  if (expected !== undefined) {
+    const got = boardHead(doc);
+    if (!Number.isInteger(expected.entries) || typeof expected.head !== "string") throw new Error("공고된 게시판 머리의 형식");
+    if (got.entries !== expected.entries) throw new Error(`받은 게시판의 기록 수(${got.entries})가 공고된 수(${expected.entries})와 다릅니다: 복호화하지 않습니다`);
+    if (got.head !== expected.head) throw new Error("받은 게시판의 마지막 체인 해시가 공고된 값과 다릅니다: 복호화하지 않습니다");
+  }
+  const agg = aggregateBoard(doc); // 체인·서명·증명을 모두 확인한다 (머리가 실제 기록에서 나온 값인지도 여기서 확인된다)
   const xi = parseS(e.keygen ? dkgSecretShare(e.id, e.keygen, index, secret) : secret);
-  return aggregateBoard(doc).map((row, k) => row.map((ct, o) => {
+  return agg.map((row, k) => row.map((ct, o) => {
     const s = S.partialDecrypt(decCtx(e.id, k, o, index, tag), xi, ct);
     return { d: hexP(s.d), proof: { c: hexS(s.proof.c), z: hexS(s.proof.z) } };
   }));
