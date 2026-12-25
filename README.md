@@ -75,9 +75,16 @@ const step = dkgStep(electionId, keygen, myIndex, secret); // keygen: 서버에�
 // { action: "wait", stage, waiting }               → 다른 위원을 기다린다
 // { action: "done" }                               → 끝났고, 기록에 내 키가 그대로 있으며 내 몫이 맞다
 // { action: "aborted", verdicts }                  → 불만 제기로 무효. 새 의식 이름으로 다시 치른다
+// 예외 "위원 N 자리의 통신 키는 이 비밀로 만든 것이 아닙니다…" → 내 자리를 남이 채웠거나, 번호·비밀을 잘못 넣었다
 
-const shares = partialDecrypt(board, myIndex, secret);      // 개표: 게시판 전체를 검증한 뒤 합계에 대한 내 조각을 만든다
+// 개표: 게시판 전체를 검증한 뒤 합계에 대한 내 조각을 만든다.
+// 넷째 인자는 공고된 마감 상태(기록 수와 마지막 체인 해시)이고, 받은 게시판이 이와 다르면 복호화하지 않는다.
+const shares = partialDecrypt(board, myIndex, secret, { entries: announcedCount, head: announcedChainHead });
 ```
+
+`{ entries, head }` 는 문턱 방식의 위원 프로그램이라면 반드시 넘겨야 합니다. 서버가 표를 일부만 담은 게시판을 주고 그 "합계"를 복호화하게 하는 것을 막는 확인이고, 문턱 방식에서는 위원 t명만 속아도 복호화가 나오기 때문입니다(PROTOCOL.md 10.2절). 값은 서버가 준 게시판에서 꺼내지 말고 선거관리 기구의 마감 공고처럼 다른 경로로 받은 것을 써야 합니다. `boardHead(board)` 는 공고하는 쪽이 이 값을 만들 때 씁니다. 넷째 인자 없이 부르는 이전 방식도 그대로 되지만 이 확인을 하지 않습니다.
+
+기록은 저장소를 거치며 JSON 객체의 항목 순서가 바뀌어도 됩니다(PostgreSQL의 jsonb 등). 같은 기록인지는 서명·해시에 들어가는 문자열로 견줍니다. 배열의 순서는 바뀌면 안 됩니다.
 
 **투표함** — 기록을 받기 전에 확인하고, 자리는 한 번만 씁니다.
 
