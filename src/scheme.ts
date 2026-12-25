@@ -64,8 +64,8 @@ export function scheme<E>(G: Group<E>, rnd: () => bigint = defaultRnd(G.q)) {
     return [G.mul(pow(b1, z), G.inv(G.exp(y1, c))), G.mul(pow(b2, z), G.inv(G.exp(y2, c)))];
   }
 
-  function proveEq(domain: string, ctx: Uint8Array, b1: E, b2: E, y1: E, y2: E, x: bigint): EqProof {
-    const w = rnd();
+  /** w 는 보통 비워 둔다(난수). 키 생성 의식처럼 같은 입력에서 같은 증명이 나와야 할 때만 넘긴다. */
+  function proveEq(domain: string, ctx: Uint8Array, b1: E, b2: E, y1: E, y2: E, x: bigint, w: bigint = rnd()): EqProof {
     const c = H(domain, ctx, [b1, b2, y1, y2, pow(b1, w), pow(b2, w)]);
     return { c, z: mod(w + c * x) };
   }
@@ -81,15 +81,19 @@ export function scheme<E>(G: Group<E>, rnd: () => bigint = defaultRnd(G.q)) {
     let x = rnd();
     while (x === 0n) x = rnd();
     const h = pow(G.g, x);
-    const w = rnd();
-    const c = H("pok", ctx, [h, pow(G.g, w)]);
-    return { x, h, pok: { c, z: mod(w + c * x) } as EqProof };
+    return { x, h, pok: proveKnow("pok", ctx, x) };
   }
-  function verifyKey(ctx: Uint8Array, h: E, pok: EqProof): boolean {
-    if (!pok || !scalarOk(pok.c) || !scalarOk(pok.z) || !G.valid(h) || G.eq(h, G.id)) return false;
-    const A = G.mul(pow(G.g, pok.z), G.inv(G.exp(h, pok.c)));
-    return H("pok", ctx, [h, A]) === pok.c;
+  /** Schnorr: y = g^x 의 x 를 안다. 문맥에 메시지를 넣으면 y 를 공개키로 하는 서명이 된다. */
+  function proveKnow(domain: string, ctx: Uint8Array, x: bigint, w: bigint = rnd()): EqProof {
+    const c = H(domain, ctx, [pow(G.g, x), pow(G.g, w)]);
+    return { c, z: mod(w + c * x) };
   }
+  function verifyKnow(domain: string, ctx: Uint8Array, y: E, pok: EqProof): boolean {
+    if (!pok || !scalarOk(pok.c) || !scalarOk(pok.z) || !G.valid(y) || G.eq(y, G.id)) return false;
+    const A = G.mul(pow(G.g, pok.z), G.inv(G.exp(y, pok.c)));
+    return H(domain, ctx, [y, A]) === pok.c;
+  }
+  const verifyKey = (ctx: Uint8Array, h: E, pok: EqProof): boolean => verifyKnow("pok", ctx, h, pok);
   const combineKeys = (hs: E[]) => hs.reduce(G.mul, G.id);
 
   // ── 암호화 ──
@@ -177,9 +181,15 @@ export function scheme<E>(G: Group<E>, rnd: () => bigint = defaultRnd(G.q)) {
   const verifyShare = (ctx: Uint8Array, hi: E, ct: Ct<E>, s: Share<E>) =>
     !!s && G.valid(s.d) && verifyEq("dec", ctx, G.g, ct.a, hi, s.d, s.proof);
 
-  /** 모든 위원의 조각을 곱해 g^m 을 얻고, m 을 0..maxVotes 에서 찾는다. 칸이 많으면 dlogTable 로 만든 표를 대신 넘긴다. */
-  function combine(ct: Ct<E>, shares: E[], maxVotes: number | ((gm: E) => number)): number {
-    const gm = G.mul(ct.b, G.inv(shares.reduce(G.mul, G.id)));
+  /**
+   * 조각을 곱해 g^m 을 얻고, m 을 0..maxVotes 에서 찾는다. 칸이 많으면 dlogTable 로 만든 표를 대신 넘긴다.
+   * weights 가 없으면 위원 전원의 조각을 그대로 곱한다 (n-of-n). 문턱 방식에서는 thresholdWeights 가 준 계수를 넘겨
+   * ∏ d_j^λ_j 를 쓴다. 조각이 t 개 이상이고 서로 다른 위원의 것인지는 thresholdWeights 가 확인한다.
+   */
+  function combine(ct: Ct<E>, shares: E[], maxVotes: number | ((gm: E) => number), weights?: bigint[]): number {
+    if (weights && weights.length !== shares.length) throw new Error("조각 수와 계수 수가 다릅니다");
+    const d = weights ? shares.reduce((s, x, i) => G.mul(s, G.exp(x, weights[i])), G.id) : shares.reduce(G.mul, G.id);
+    const gm = G.mul(ct.b, G.inv(d));
     if (typeof maxVotes === "function") return maxVotes(gm);
     let acc = G.id;
     for (let m = 0; m <= maxVotes; m++, acc = G.mul(acc, G.g)) if (G.eq(acc, gm)) return m;
@@ -197,7 +207,35 @@ export function scheme<E>(G: Group<E>, rnd: () => bigint = defaultRnd(G.q)) {
     };
   }
 
-  return { G, H, recommit, proveEq, verifyEq, keygen, verifyKey, combineKeys, encrypt, addCt, proveRange, verifyRange,
+  // ── 문턱 (t-of-n): Shamir 다항식, Feldman 커밋, 지수에서의 Lagrange 보간 ──
+  const inverse = (x: bigint): bigint => {
+    let r = 1n;
+    for (let b = mod(x), e = G.q - 2n; e > 0n; e >>= 1n, b = (b * b) % G.q) if (e & 1n) r = (r * b) % G.q; // q 는 소수
+    return r;
+  };
+  /** f(x) = Σ coefs[k]·x^k mod q */
+  const polyEval = (coefs: bigint[], x: bigint): bigint => coefs.reduceRight((r, a) => mod(r * x + a), 0n);
+  /** 계수의 커밋 C_k = g^coefs[k] */
+  const polyCommit = (coefs: bigint[]): E[] => coefs.map((a) => pow(G.g, a));
+  /** g^f(x) = ∏ C_k^(x^k). 계수를 몰라도 커밋만으로 계산한다. */
+  const commitEval = (commits: E[], x: bigint): E => commits.reduceRight((r, c) => G.mul(G.exp(r, x), c), G.id);
+  /** 받은 몫 s 가 커밋된 다항식의 x 에서의 값인가 (Feldman) */
+  const verifyDealt = (commits: E[], x: bigint, s: bigint): boolean =>
+    scalarOk(s) && commits.every(G.valid) && G.eq(pow(G.g, s), commitEval(commits, x));
+  /** 점 xs 에서 0 으로의 Lagrange 계수 λ_j = ∏_{m≠j} x_m / (x_m − x_j). 점은 0 이 아니고 서로 달라야 한다. */
+  function lagrangeAtZero(xs: bigint[]): bigint[] {
+    const p = xs.map(mod);
+    if (p.some((x) => x === 0n) || new Set(p).size !== p.length) throw new Error("위원 번호가 0 이거나 겹칩니다");
+    return p.map((xj, j) => p.reduce((l, xm, m) => (m === j ? l : mod(l * xm * inverse(xm - xj))), 1n));
+  }
+  /** 문턱 복호화에 쓸 계수. 서로 다른 점이 t 개 이상이어야 한다 (모자라면 예외: t−1 개로는 복호화하지 않는다). */
+  function thresholdWeights(xs: bigint[], t: number): bigint[] {
+    if (!Number.isInteger(t) || t < 1 || xs.length < t) throw new Error("개표 위원 수가 문턱보다 적습니다");
+    return lagrangeAtZero(xs);
+  }
+
+  return { G, H, recommit, proveEq, verifyEq, keygen, proveKnow, verifyKnow, verifyKey, combineKeys,
+    polyEval, polyCommit, commitEval, verifyDealt, lagrangeAtZero, thresholdWeights, encrypt, addCt, proveRange, verifyRange,
     ballotCtx, castBallot, castBallotOpen, checkOpening, verifyBallot, aggregate, partialDecrypt, verifyShare, combine, dlogTable };
 }
 

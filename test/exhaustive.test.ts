@@ -84,3 +84,100 @@ test("집계(전수): 유권자 3명 × 선택지 3개의 모든 투표 조합�
     assert.deepEqual(counts, [0, 1, 2].map((o) => votes.filter((x) => x === o).length));
   }
 });
+
+// ── 문턱 (t-of-n) ──
+/** {0..n-1} 의 부분집합 가운데 크기가 size 인 것 전부 */
+const subsets = (n: number, size: number): number[][] =>
+  size === 0 ? [[]] : n < size ? [] : [...subsets(n - 1, size), ...subsets(n - 1, size - 1).map((s) => [...s, n - 1])];
+/** 차수 t−1 이하의 다항식 전부 (계수 q^t 가지) */
+const polys = (t: number): bigint[][] =>
+  Array.from({ length: Q ** t }, (_, v) => Array.from({ length: t }, (_, k) => BigInt(Math.floor(v / Q ** k) % Q)));
+const pt = (j: number) => BigInt(j + 1); // 위원 j 의 점
+
+test("문턱(전수): 모든 다항식에서 t 명 이상의 어느 부분집합으로 보간해도 비밀이 나오고, t−1 명으로는 (최고차 계수가 0 이 아닌 한) 틀린 값이 나온다", () => {
+  const S = scheme(G);
+  let right = 0, wrong = 0;
+  for (const [t, n] of [[1, 3], [2, 3], [2, 4], [3, 4], [3, 5]]) for (const a of polys(t)) {
+    const shares = Array.from({ length: n }, (_, j) => S.polyEval(a, pt(j)));
+    const at0 = (who: number[]) => S.lagrangeAtZero(who.map(pt)).reduce((s, l, p) => (s + l * shares[who[p]]) % G.q, 0n);
+    for (let size = t; size <= n; size++) for (const who of subsets(n, size)) { assert.equal(at0(who), a[0]); right++; }
+    if (t > 1) for (const who of subsets(n, t - 1)) {
+      assert.equal(at0(who) === a[0], a[t - 1] === 0n, `t=${t} 계수 ${a} 위원 ${who}`); wrong++;
+      assert.throws(() => S.thresholdWeights(who.map(pt), t)); // 계수를 내주지 않는다
+    }
+  }
+  assert.ok(right > 10000 && wrong > 10000);
+});
+
+test("문턱(전수): t−1 명의 몫은 비밀에 대해 아무것도 알려 주지 않는다 (어떤 몫 값에서도 모든 비밀이 정확히 한 번씩 가능)", () => {
+  const S = scheme(G);
+  for (const [t, n] of [[2, 3], [3, 4]]) for (const who of subsets(n, t - 1)) {
+    const seen = new Map<string, Set<bigint>>();
+    for (const a of polys(t)) {
+      const view = who.map((j) => S.polyEval(a, pt(j))).join(",");
+      const set = seen.get(view) ?? new Set<bigint>();
+      assert.ok(!set.has(a[0]), "같은 몫에 같은 비밀이 두 번"); set.add(a[0]); seen.set(view, set);
+    }
+    assert.equal(seen.size, Q ** (t - 1)); // 가능한 몫 값 전부
+    for (const set of seen.values()) assert.equal(set.size, Q); // 몫이 무엇이든 비밀 q 가지가 모두 가능
+  }
+});
+
+test("문턱(전수): 커밋 검사는 맞는 몫 하나만 받아들이고, 커밋에서 계산한 검증 키는 g^몫 과 같다", () => {
+  const S = scheme(G);
+  let n = 0;
+  for (const t of [1, 2, 3]) for (const a of polys(t)) {
+    const C = S.polyCommit(a);
+    for (let x = 1; x < Q; x++) {
+      const fx = S.polyEval(a, BigInt(x));
+      assert.ok(G.eq(S.commitEval(C, BigInt(x)), G.exp(G.g, fx)));
+      for (let s = 0; s < Q; s++) { assert.equal(S.verifyDealt(C, BigInt(x), BigInt(s)), BigInt(s) === fx); n++; }
+      assert.equal(S.verifyDealt(C, BigInt(x), fx + G.q), false); // 범위 밖의 스칼라
+    }
+  }
+  assert.equal(n, (Q + Q ** 2 + Q ** 3) * (Q - 1) * Q);
+});
+
+test("문턱(전수): 위원 번호가 0 이거나 겹치면 계수를 내주지 않는다", () => {
+  const S = scheme(G);
+  for (let x = 0; x < Q; x++) for (let y = 0; y < Q; y++) {
+    const bad = x === 0 || y === 0 || x === y;
+    if (bad) assert.throws(() => S.lagrangeAtZero([BigInt(x), BigInt(y)])); else S.lagrangeAtZero([BigInt(x), BigInt(y)]);
+  }
+  assert.throws(() => S.lagrangeAtZero([1n, 12n])); // mod q 로 같은 점
+  assert.throws(() => S.thresholdWeights([1n, 2n], 3));
+  assert.throws(() => S.thresholdWeights([], 0));
+});
+
+test("문턱(전수): 분배자 없는 키 생성 뒤, 모든 평문과 모든 t 명 이상의 부분집합에서 복호화가 맞고 증명이 통과한다", () => {
+  let checked = 0;
+  for (const [t, n, seed] of [[2, 3, [3, 1, 4, 1, 5, 9, 2, 6]], [3, 4, [2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5]], [3, 3, [5, 3, 5, 8, 9, 7, 9, 3, 2]], [1, 2, [6, 2]]] as [number, number, number[]][]) {
+    const S = scheme(G, seq([7, 3, 9, 2, 8, 4, 6, 1, 10, 5]));
+    // 위원마다 다항식 하나: 계수는 정해 둔 수열에서 (상수항은 0 이 아니게)
+    const fs = Array.from({ length: n }, (_, i) => Array.from({ length: t }, (_, k) => BigInt(seed[(i * t + k) % seed.length] % Q || 1)));
+    const Cs = fs.map(S.polyCommit);
+    // 받은 몫은 모두 커밋과 맞는다. 선거 공개키 = 상수항 커밋의 곱, 검증 키 = 커밋에서 계산
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) assert.ok(S.verifyDealt(Cs[i], pt(j), S.polyEval(fs[i], pt(j))));
+    const h = Cs.reduce((p, c) => G.mul(p, c[0]), G.id);
+    if (G.eq(h, G.id)) continue; // 장난감 군에서는 비밀의 합이 0 일 수 있다 (실제 군에서는 무시할 확률이고, 그때는 의식을 거부한다)
+    const F = Array.from({ length: t }, (_, k) => Cs.reduce((p, c) => G.mul(p, c[k]), G.id));
+    const xs = Array.from({ length: n }, (_, j) => fs.reduce((s, f) => (s + S.polyEval(f, pt(j))) % G.q, 0n));
+    const hs = xs.map((_, j) => S.commitEval(F, pt(j)));
+    xs.forEach((x, j) => assert.ok(G.eq(hs[j], G.exp(G.g, x))));
+    for (let m = 0; m < Q; m++) for (let r = 0; r < Q; r++) {
+      const ct = S.encrypt(h, BigInt(m), BigInt(r));
+      const parts = xs.map((x) => S.partialDecrypt(ctx, x, ct));
+      parts.forEach((p, j) => assert.ok(S.verifyShare(ctx, hs[j], ct, p))); // 다른 위원의 키로는 통과하지 않는다는 것은 실제 군에서 본다 (위수 11 에서는 도전값이 우연히 맞을 수 있다)
+      for (let size = t; size <= n; size++) for (const who of subsets(n, size)) {
+        assert.equal(S.combine(ct, who.map((j) => parts[j].d), Q - 1, S.thresholdWeights(who.map(pt), t)), m); checked++;
+      }
+      // 계수 없이 그대로 곱하면(전원 방식의 합치기) 맞지 않는다: 두 방식의 조각은 섞어 쓸 수 없다
+      if (t < n && !G.eq(ct.a, G.id)) {
+        const who = subsets(n, t)[0], plain = () => S.combine(ct, who.map((j) => parts[j].d), Q - 1);
+        const sum = who.reduce((s, j) => s + xs[j], 0n) % G.q, x0 = fs.reduce((s, f) => s + f[0], 0n) % G.q;
+        if (sum !== x0) assert.notEqual(plain(), m);
+      }
+    }
+  }
+  assert.ok(checked > 1000);
+});
