@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { simulate } from "./simulate.ts";
-import { aggregateBoard, aggregateTrusted, auditBallot, castVote, checkBallot, checkTrusteeShares, electionKey, newToken, tallyFromAggregate, verifyBoard, type BoardJson } from "../src/board.ts";
+import { aggregateBoard, aggregateTrusted, auditBallot, castVote, checkBallot, checkToken, checkTrusteeShares, electionKey, issuerKey, newToken, tallyFromAggregate, verifyBoard, type BoardJson } from "../src/board.ts";
 
 test("선거 전체: 발급 → 투표 → 게시판 → 개표 → 검증", async () => {
   const { doc, truth } = await simulate({ voters: 20, contests: [3, 2], revote: true });
@@ -47,4 +47,24 @@ test("투표함용 빠른 경로: 받을 때 검증한 표로 만든 합계가 �
   const t0 = doc.election.contests.map((c, k) => c.options.map((_, o) => doc.tally!.decryptions[k][o][0]));
   checkTrusteeShares(doc.election, fast.agg, 0, t0);
   assert.throws(() => checkTrusteeShares(doc.election, fast.agg, 1, t0)); // 다른 위원의 조각으로는 통과하지 못함
+});
+
+test("발급 공개키: 조건이나 표기가 다른 선거 설정은 투표권 확인과 게시판 검증에서 거부", async () => {
+  const { doc } = await simulate({ voters: 3, contests: [2], revote: false });
+  const e = doc.election, en = doc.entries[0], n = e.issuerKey.n;
+  assert.equal(e.issuerKey.e, "10001");
+  assert.ok(checkToken(e, en.token, en.signature));
+  assert.deepEqual(issuerKey(e), { n: BigInt("0x" + n), e: 65537n });
+  const bad: [string, unknown][] = [
+    ["e = 1", { n, e: "1" }], ["e = 3", { n, e: "3" }], ["e 앞에 0", { n, e: "010001" }], ["e 대문자·0x", { n, e: "0X10001" }], ["e 끝에 줄바꿈", { n, e: "10001\n" }],
+    ["n 대문자", { n: n.toUpperCase(), e: "10001" }], ["n 앞에 0", { n: "0" + n, e: "10001" }], ["n 에 밑줄", { n: n.slice(0, 4) + "_" + n.slice(4), e: "10001" }],
+    ["짝수 n", { n: n.slice(0, -1) + "0", e: "10001" }], ["1024비트 n", { n: n.slice(0, 255) + "1", e: "10001" }], ["8192비트를 넘는 n", { n: n.repeat(9), e: "10001" }],
+    ["숫자로 적은 키", { n: 5, e: 65537 }], ["배열로 적은 n", { n: [n], e: "10001" }], ["없음", undefined],
+  ];
+  for (const [name, key] of bad) {
+    const el = { ...e, issuerKey: key } as typeof e;
+    assert.throws(() => issuerKey(el), /발급 공개키/, name);
+    assert.equal(checkToken(el, en.token, en.signature), false, name);
+    assert.throws(() => verifyBoard({ ...doc, election: el }), /발급 공개키/, name);
+  }
 });

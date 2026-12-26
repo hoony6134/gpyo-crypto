@@ -3,7 +3,7 @@
 // 형식 명세는 PROTOCOL.md. 독립 검증기(gpyo-verify)는 이 코드를 쓰지 않고 명세만 보고 따로 구현한다.
 import { sha256 } from "@noble/hashes/sha2.js";
 import { ristretto as G } from "./group.js";
-import { verifySig } from "./token.js";
+import { checkIssuerPublic, verifySig } from "./token.js";
 import { S, hex, hexP, hexS, parseP, parseS, te, unhex } from "./codec.js";
 import { dkgSecretShare, thresholdKey, transcriptHash } from "./dkg.js";
 // ── 문맥 문자열 ──
@@ -17,7 +17,19 @@ export const tokenMessage = (id, token) => te.encode(`gpyo/token|${id}|${token}`
 export const genesis = (id, tag = "") => hex(sha256(te.encode(`gpyo/chain|${id}${tag}`)));
 export const receiptOf = (ballot) => hex(sha256(te.encode(ballot)));
 export const chainNext = (prev, token, revision, receipt) => hex(sha256(te.encode(`${prev}|${token}|${revision}|${receipt}`)));
-export const issuerKey = (e) => ({ n: BigInt("0x" + e.issuerKey.n), e: BigInt("0x" + e.issuerKey.e) });
+const ISSUER_HEX = /^[1-9a-f][0-9a-f]*$/; // 16진 소문자, 앞자리 0 없음: 같은 키를 적는 방법은 하나뿐이다
+/**
+ * 선거 설정의 발급 공개키. 표기(앞자리 0 없는 16진 소문자)와 값(e = 65537, n 은 2048~8192비트의 홀수)을 확인하고, 틀리면 예외 (PROTOCOL.md 4절).
+ * 투표권을 청하는 브라우저, 받는 투표함, 검증하는 누구나 이 함수를 거친다.
+ */
+export function issuerKey(e) {
+    const k = e?.issuerKey;
+    if (!k || typeof k.n !== "string" || typeof k.e !== "string" || k.n.length > 2048 || k.e.length > 8 || !ISSUER_HEX.test(k.n) || !ISSUER_HEX.test(k.e))
+        throw new Error("발급 공개키의 형식");
+    const pk = { n: BigInt("0x" + k.n), e: BigInt("0x" + k.e) };
+    checkIssuerPublic(pk);
+    return pk;
+}
 export const newToken = () => hex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
 // ── 개표 위원 ──
 /** [개표 위원의 기기] 키 쌍을 만든다. x 는 기기 밖으로 내보내지 않는다. */
@@ -210,6 +222,7 @@ export function checkToken(e, token, signature) {
 /** 집계에 들어가는 표를 고른다: 토큰마다 마지막 revision 하나. 체인·서명·증명을 모두 확인한다. */
 export function countedBallots(doc) {
     const e = doc.election, { h } = electionKey(e);
+    issuerKey(e); // 발급 공개키가 조건에 맞지 않으면 기록을 보기 전에 이유를 밝혀 거부한다
     const last = new Map();
     let prev = genesisOf(e);
     doc.entries.forEach((en, i) => {

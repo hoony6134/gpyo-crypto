@@ -66,7 +66,11 @@ export declare const tokenMessage: (id: string, token: string) => Uint8Array<Arr
 export declare const genesis: (id: string, tag?: string) => string;
 export declare const receiptOf: (ballot: string) => string;
 export declare const chainNext: (prev: string, token: string, revision: number, receipt: string) => string;
-export declare const issuerKey: (e: ElectionJson) => IssuerPublic;
+/**
+ * 선거 설정의 발급 공개키. 표기(앞자리 0 없는 16진 소문자)와 값(e = 65537, n 은 2048~8192비트의 홀수)을 확인하고, 틀리면 예외 (PROTOCOL.md 4절).
+ * 투표권을 청하는 브라우저, 받는 투표함, 검증하는 누구나 이 함수를 거친다.
+ */
+export declare function issuerKey(e: ElectionJson): IssuerPublic;
 export declare const newToken: () => string;
 /** [개표 위원의 기기] 키 쌍을 만든다. x 는 기기 밖으로 내보내지 않는다. */
 export declare function trusteeKeygen(electionId: string, index: number): {
