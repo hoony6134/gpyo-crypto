@@ -81,6 +81,29 @@ export function canonicalJson(v) {
  * v1 에서는 증명·체인에 들어가지 않는다: 공고된 값과 **견줄 때만** 뜻이 있다 (서버가 준 설정에서 계산한 값끼리 견주면 아무것도 견주지 않는 것과 같다).
  */
 export const electionFingerprint = (e) => hex(sha256(te.encode("gpyo/election|" + canonicalJson(e))));
+/**
+ * 선거 설정의 모양을 확인한다 (PROTOCOL.md 5절). 틀리면 예외.
+ * 템플릿 문자열과 참·거짓 판정은 아무 값이나 받아 준다: id 가 ["x"] 여도 "x" 로 읽히고, allowRevote 가 [] 여도 참이다.
+ * 독립 검증기는 그런 기록을 거부하므로, 여기서 자료형까지 보아 두 구현의 판정이 갈리지 않게 한다.
+ * 표준형으로 적을 수 없는 설정(정수가 아닌 수, 올바른 유니코드가 아닌 문자열, 영숫자·밑줄이 아닌 항목 이름)도 거부한다.
+ */
+export function checkElectionShape(e) {
+    if (!e || typeof e !== "object" || Array.isArray(e))
+        throw new Error("선거 설정의 형식");
+    if (typeof e.id !== "string" || e.id.length === 0)
+        throw new Error("선거 id 는 빈 문자열이 아닌 문자열이어야 합니다");
+    if (typeof e.allowRevote !== "boolean")
+        throw new Error("allowRevote 는 true 또는 false 여야 합니다");
+    if (e.title !== undefined && typeof e.title !== "string")
+        throw new Error("선거 제목의 형식");
+    if (!Array.isArray(e.contests) || e.contests.length < 1)
+        throw new Error("문항이 없습니다");
+    e.contests.forEach((c, k) => {
+        if (!c || typeof c !== "object" || !Array.isArray(c.options) || c.options.length < 1 || !c.options.every((o) => typeof o === "string") || (c.title !== undefined && typeof c.title !== "string"))
+            throw new Error(`문항 ${k}: 형식`);
+    });
+    canonicalJson(e);
+}
 /** 발급 키 지문 = SHA-256("gpyo/issuer|<n>|<e>"). 키가 4절의 조건에 맞지 않으면 예외. */
 export function issuerKeyFingerprint(e) {
     issuerKey(e);
@@ -274,6 +297,7 @@ export function checkAuditRecord(r) {
             return false;
         if (typeof r.ballot !== "string" || !Array.isArray(r.choices) || !Array.isArray(r.opening) || !r.opening.every((row) => Array.isArray(row)))
             return false;
+        checkElectionShape(r.election); // 게시판과 같은 기준: 자료형이 다른 설정은 독립 검증기도 거부한다
         return auditBallot(r.election, r.ballot, r.choices, r.opening);
     }
     catch {
@@ -293,11 +317,18 @@ export function checkToken(e, token, signature) {
 // ── 게시판 전체 ──
 /** 집계에 들어가는 표를 고른다: 토큰마다 마지막 revision 하나. 체인·서명·증명을 모두 확인한다. */
 export function countedBallots(doc) {
+    if (!doc || typeof doc !== "object")
+        throw new Error("형식");
+    checkElectionShape(doc.election);
+    if (!Array.isArray(doc.entries))
+        throw new Error("기록의 형식");
     const e = doc.election, { h } = electionKey(e);
     issuerKey(e); // 발급 공개키가 조건에 맞지 않으면 기록을 보기 전에 이유를 밝혀 거부한다
     const last = new Map();
     let prev = genesisOf(e);
     doc.entries.forEach((en, i) => {
+        if (!en || typeof en !== "object" || ![en.token, en.signature, en.ballot, en.receipt, en.chainHash].every((x) => typeof x === "string"))
+            throw new Error(`기록 ${i}: 형식`);
         if (!checkToken(e, en.token, en.signature))
             throw new Error(`기록 ${i}: 투표권 서명`);
         const seen = last.get(en.token);
@@ -450,11 +481,16 @@ export function tallyFromAggregate(e, agg, decryptions, counted, trustees) {
         throw new Error("전원 방식의 개표에는 위원 목록을 적지 않습니다");
     const who = mode === "all" ? Array.from({ length: n }, (_, t) => t) : checkTallyTrustees(e, trustees);
     const weights = mode === "all" ? undefined : S.thresholdWeights(who.map((j) => BigInt(j + 1)), keyMode(e).t);
-    const perTrustee = who.map((t, pos) => checkSharesWith(e, hs, tag, agg, t, agg.map((row, k) => row.map((_, o) => {
-        if (decryptions[k]?.[o]?.length !== who.length)
-            throw new Error("조각 수");
-        return decryptions[k][o][pos];
-    }))));
+    // 조각의 배열은 문항 수·칸 수·위원 수와 정확히 맞아야 한다 (남는 줄이나 배열 아닌 객체를 못 본 척하지 않는다)
+    if (!Array.isArray(decryptions) || decryptions.length !== agg.length)
+        throw new Error("문항 수");
+    agg.forEach((row, k) => {
+        if (!Array.isArray(decryptions[k]) || decryptions[k].length !== row.length)
+            throw new Error(`문항 ${k}: 칸 수`);
+        row.forEach((_, o) => { if (!Array.isArray(decryptions[k][o]) || decryptions[k][o].length !== who.length)
+            throw new Error("조각 수"); });
+    });
+    const perTrustee = who.map((t, pos) => checkSharesWith(e, hs, tag, agg, t, agg.map((row, k) => row.map((_, o) => decryptions[k][o][pos]))));
     const dlog = S.dlogTable(counted); // g^0..g^표 수 를 한 번만 만든다
     return agg.map((row, k) => {
         const r = row.map((ct, o) => S.combine(ct, perTrustee.map((p) => p[k][o]), dlog, weights));
@@ -465,16 +501,23 @@ export function tallyFromAggregate(e, agg, decryptions, counted, trustees) {
 }
 /** [누구나] 게시판 전체 검증. 성공하면 [문항][칸] 득표를 돌려주고 (순위 선택 문항은 조합별 표 수, rankedTuples 순서), 하나라도 틀리면 예외. */
 export function verifyBoard(doc, skipCountCheck = false) {
-    if (doc.format !== "gpyo-board/v1")
+    if (!doc || typeof doc !== "object" || doc.format !== "gpyo-board/v1")
         throw new Error("형식");
     const e = doc.election;
     const counted = countedBallots(doc);
     if (!doc.tally)
         throw new Error("아직 개표되지 않았습니다");
+    if (typeof doc.tally !== "object" || Array.isArray(doc.tally))
+        throw new Error("개표 기록의 형식");
     const agg = e.contests.map((c, k) => S.aggregate(counted.map((bs) => bs[k]), contestShape(c).cells));
     const counts = tallyFromAggregate(e, agg, doc.tally.decryptions, counted.length, doc.tally.trustees);
-    if (!skipCountCheck && JSON.stringify(counts) !== JSON.stringify(doc.tally.counts))
-        throw new Error("발표된 결과와 다시 계산한 결과가 다릅니다");
+    if (!skipCountCheck) {
+        const pub = doc.tally.counts;
+        if (!Array.isArray(pub) || !pub.every((r) => Array.isArray(r) && r.every((x) => Number.isInteger(x))))
+            throw new Error("발표된 결과의 형식: 득표는 정수의 배열이어야 합니다");
+        if (JSON.stringify(counts) !== JSON.stringify(pub))
+            throw new Error("발표된 결과와 다시 계산한 결과가 다릅니다");
+    }
     return counts;
 }
 /**

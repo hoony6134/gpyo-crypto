@@ -168,6 +168,7 @@ const tally = { trustees, decryptions, counts };
 | 모의 선거 전체와 게시판 변조 시험 | `npm test` (`test/board.test.ts`) |
 | 순위 선택: 부정 표·문맥 옮기기·결과 조작, 탈락·이양을 표 한 장씩 센 결과와 대조 | `npm test` (`test/ranked.test.ts`) |
 | 순위 선택이 생기기 전의 기록이 그대로 검증되는지 | `npm test` (`test/vectors/board-choice.json`) |
+| 두 검증기의 판정이 갈리던 기록 54건(자료형·16진 표기·남는 조각 등)에 같은 판정을 내는지, 남은 차이가 문서화된 정수 표기뿐인지 | `npm test` (`test/strict.test.ts`, `test/vectors/strict.json`) |
 | 제출 전 감사: 감사 기록 30건의 판정(파이썬 검증기와 같은 파일), 화면과 다른 선택을 암호화한 표가 걸리는지 | `npm test` (`test/audit.test.ts`, `test/vectors/audit.json`) |
 | 선거 지문: 표준형과 해시의 사례(파이썬 검증기와 같은 파일), 설정을 바꾸면 달라지는지, 검증 코드의 상태 | `npm test` (`test/fingerprint.test.ts`, `test/vectors/fingerprints.json`) |
 | 문턱 방식: 위수 11인 군에서 모든 다항식·모든 부분집합 전수 검사(t명 이상이면 복호화, t−1명의 몫은 비밀과 무관, 커밋 검사는 맞는 몫만 통과) | `npm test` (`test/exhaustive.test.ts`) |

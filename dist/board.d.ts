@@ -82,6 +82,13 @@ export declare function canonicalJson(v: unknown): string;
  * v1 에서는 증명·체인에 들어가지 않는다: 공고된 값과 **견줄 때만** 뜻이 있다 (서버가 준 설정에서 계산한 값끼리 견주면 아무것도 견주지 않는 것과 같다).
  */
 export declare const electionFingerprint: (e: ElectionJson) => string;
+/**
+ * 선거 설정의 모양을 확인한다 (PROTOCOL.md 5절). 틀리면 예외.
+ * 템플릿 문자열과 참·거짓 판정은 아무 값이나 받아 준다: id 가 ["x"] 여도 "x" 로 읽히고, allowRevote 가 [] 여도 참이다.
+ * 독립 검증기는 그런 기록을 거부하므로, 여기서 자료형까지 보아 두 구현의 판정이 갈리지 않게 한다.
+ * 표준형으로 적을 수 없는 설정(정수가 아닌 수, 올바른 유니코드가 아닌 문자열, 영숫자·밑줄이 아닌 항목 이름)도 거부한다.
+ */
+export declare function checkElectionShape(e: ElectionJson): void;
 /** 발급 키 지문 = SHA-256("gpyo/issuer|<n>|<e>"). 키가 4절의 조건에 맞지 않으면 예외. */
 export declare function issuerKeyFingerprint(e: ElectionJson): string;
 /** [개표 위원의 기기] 키 쌍을 만든다. x 는 기기 밖으로 내보내지 않는다. */
