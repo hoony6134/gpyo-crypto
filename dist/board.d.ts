@@ -150,6 +150,23 @@ export declare function castVote(e: ElectionJson, token: string, choices: Choice
 export declare function checkBallot(e: ElectionJson, h: Pt, token: string, ballot: string): Ballot<Pt>[];
 /** [유권자·독립 도구] 제출 전 감사: 이 표가 정말 choices 를 담고 있는가. 감사한 표는 제출하지 않고 새로 만든다. */
 export declare function auditBallot(e: ElectionJson, ballot: string, choices: Choice[], opening: string[][]): boolean;
+/**
+ * 제출 전 감사의 기록 (PROTOCOL.md 7절). "표 열어 보기"를 고른 유권자에게 이 기록을 내려 주고, 유권자는 독립 도구(gpyo-verify 의 --audit)로 확인한다.
+ * 토큰은 넣지 않는다 (v1 의 투표권은 가진 사람이면 누구나 쓸 수 있다). 열어 본 표는 제출하지 않는다.
+ */
+export type AuditRecordJson = {
+    format: "gpyo-audit/v1";
+    election: ElectionJson;
+    ballot: string;
+    choices: Choice[];
+    opening: string[][];
+};
+export declare const auditRecord: (e: ElectionJson, ballot: string, choices: Choice[], opening: string[][]) => AuditRecordJson;
+/**
+ * 감사 기록을 확인한다 (auditBallot 과 같은 계산). 독립 도구와 같은 판정을 내는지 시험하기 위한 것이다.
+ * 표를 만든 코드가 스스로 "확인됨"이라고 하는 것은 감사가 아니다: 화면에는 이 결과가 아니라 "독립 도구로 확인하세요"를 보여 줘야 한다.
+ */
+export declare function checkAuditRecord(r: AuditRecordJson): boolean;
 /** [투표함] 투표권 서명 확인 */
 export declare function checkToken(e: ElectionJson, token: string, signature: string): boolean;
 /** 집계에 들어가는 표를 고른다: 토큰마다 마지막 revision 하나. 체인·서명·증명을 모두 확인한다. */

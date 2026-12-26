@@ -265,6 +265,25 @@ export function auditBallot(e: ElectionJson, ballot: string, choices: Choice[], 
   } catch { return false; }
 }
 
+/**
+ * 제출 전 감사의 기록 (PROTOCOL.md 7절). "표 열어 보기"를 고른 유권자에게 이 기록을 내려 주고, 유권자는 독립 도구(gpyo-verify 의 --audit)로 확인한다.
+ * 토큰은 넣지 않는다 (v1 의 투표권은 가진 사람이면 누구나 쓸 수 있다). 열어 본 표는 제출하지 않는다.
+ */
+export type AuditRecordJson = { format: "gpyo-audit/v1"; election: ElectionJson; ballot: string; choices: Choice[]; opening: string[][] };
+export const auditRecord = (e: ElectionJson, ballot: string, choices: Choice[], opening: string[][]): AuditRecordJson =>
+  ({ format: "gpyo-audit/v1", election: e, ballot, choices: choices.map((c) => (typeof c === "number" ? c : [...c])), opening: opening.map((r) => [...r]) });
+/**
+ * 감사 기록을 확인한다 (auditBallot 과 같은 계산). 독립 도구와 같은 판정을 내는지 시험하기 위한 것이다.
+ * 표를 만든 코드가 스스로 "확인됨"이라고 하는 것은 감사가 아니다: 화면에는 이 결과가 아니라 "독립 도구로 확인하세요"를 보여 줘야 한다.
+ */
+export function checkAuditRecord(r: AuditRecordJson): boolean {
+  try {
+    if (!r || typeof r !== "object" || r.format !== "gpyo-audit/v1" || Object.keys(r).sort().join() !== "ballot,choices,election,format,opening") return false;
+    if (typeof r.ballot !== "string" || !Array.isArray(r.choices) || !Array.isArray(r.opening) || !r.opening.every((row) => Array.isArray(row))) return false;
+    return auditBallot(r.election, r.ballot, r.choices, r.opening);
+  } catch { return false; }
+}
+
 /** [투표함] 투표권 서명 확인 */
 export function checkToken(e: ElectionJson, token: string, signature: string): boolean {
   try { unhex(token, 32); return verifySig(issuerKey(e), tokenMessage(e.id, token), unhex(signature)); } catch { return false; }

@@ -38,6 +38,19 @@ receiptStatus(board.entries, receipt); // { status: "counted" | "superseded" | "
 
 `receiptStatus` 가 `superseded` 인데 유권자가 다시 투표한 적이 없다면 누군가 그 투표권으로 표를 덮어쓴 것입니다. 서버가 준 설정에서 계산한 지문을 서버가 준 지문과 견주는 것은 아무것도 견주지 않는 것과 같습니다.
 
+### 제출 전 감사
+
+```ts
+import { castVote, auditRecord, receiptOf } from "gpyo-crypto";
+
+const v = castVote(election, token, choices);
+// 1. 검증 코드 v.receipt 를 먼저 화면에 보여 준다. 2. 그 뒤에 유권자가 "열어 보기" 또는 "제출"을 고른다.
+const record = auditRecord(election, v.ballot, choices, v.opening); // 열어 보기: 이 기록(gpyo-audit/v1)을 내려 준다. 토큰은 들어가지 않는다
+// 3. 열어 본 표는 버리고 castVote 로 새 표를 만든다.
+```
+
+유권자는 내려받은 기록을 **독립 도구**로 확인합니다(`python3 verify.py --audit gpyo-audit.json`, gpyo-verify). `auditBallot` / `checkAuditRecord` 는 표를 만든 것과 같은 코드라서, 그 결과를 화면에 "확인됨"으로 보여 주는 것은 감사가 아닙니다. 검증 코드를 보여 주기 전에 열어 보기 여부를 묻거나, 열어 보기를 고른 뒤에 표를 만드는 구현은 아무것도 보장하지 않습니다(PROTOCOL.md 7절).
+
 ### 순위 선택 문항
 
 문항 설정에 `type: "ranked"` 를 적습니다. 후보 k명에 2순위까지면 표의 칸은 k²개입니다(조합의 순서는 PROTOCOL.md 3.1절).
@@ -47,7 +60,7 @@ import { castVote, auditBallot, contestShape, rankedOutcome, verifyBoard } from 
 
 // election.contests = [{ options: ["찬성", "반대"] }, { options: ["가", "나", "다"], type: "ranked" }]
 const v = castVote(election, token, [0, [2, 0]]);      // 문항 1: 선택지 0. 문항 2: 1순위 다, 2순위 가 ([2] 면 1순위만)
-auditBallot(election, v.ballot, [0, [2, 0]], v.opening); // 제출 전 감사
+auditBallot(election, v.ballot, [0, [2, 0]], v.opening); // 제출 전 감사 (같은 코드의 자기 확인: 아래 "제출 전 감사" 참고)
 contestShape(election.contests[1]).tuples;               // 칸 번호 → 순위 조합: [[0],[1],[2],[0,1],[0,2],…]
 
 const counts = verifyBoard(board);                       // counts[1] = 조합별 표 수 (9칸)
@@ -155,6 +168,7 @@ const tally = { trustees, decryptions, counts };
 | 모의 선거 전체와 게시판 변조 시험 | `npm test` (`test/board.test.ts`) |
 | 순위 선택: 부정 표·문맥 옮기기·결과 조작, 탈락·이양을 표 한 장씩 센 결과와 대조 | `npm test` (`test/ranked.test.ts`) |
 | 순위 선택이 생기기 전의 기록이 그대로 검증되는지 | `npm test` (`test/vectors/board-choice.json`) |
+| 제출 전 감사: 감사 기록 30건의 판정(파이썬 검증기와 같은 파일), 화면과 다른 선택을 암호화한 표가 걸리는지 | `npm test` (`test/audit.test.ts`, `test/vectors/audit.json`) |
 | 선거 지문: 표준형과 해시의 사례(파이썬 검증기와 같은 파일), 설정을 바꾸면 달라지는지, 검증 코드의 상태 | `npm test` (`test/fingerprint.test.ts`, `test/vectors/fingerprints.json`) |
 | 문턱 방식: 위수 11인 군에서 모든 다항식·모든 부분집합 전수 검사(t명 이상이면 복호화, t−1명의 몫은 비밀과 무관, 커밋 검사는 맞는 몫만 통과) | `npm test` (`test/exhaustive.test.ts`) |
 | 문턱 방식: 키 생성 의식, 틀린 몫·거짓 불만의 판정, 명단 바꿔치기, 문턱 복호화, 문맥 묶기, 게시판 변조 | `npm test` (`test/threshold.test.ts`) |

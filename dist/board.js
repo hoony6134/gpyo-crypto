@@ -263,6 +263,23 @@ export function auditBallot(e, ballot, choices, opening) {
         return false;
     }
 }
+export const auditRecord = (e, ballot, choices, opening) => ({ format: "gpyo-audit/v1", election: e, ballot, choices: choices.map((c) => (typeof c === "number" ? c : [...c])), opening: opening.map((r) => [...r]) });
+/**
+ * 감사 기록을 확인한다 (auditBallot 과 같은 계산). 독립 도구와 같은 판정을 내는지 시험하기 위한 것이다.
+ * 표를 만든 코드가 스스로 "확인됨"이라고 하는 것은 감사가 아니다: 화면에는 이 결과가 아니라 "독립 도구로 확인하세요"를 보여 줘야 한다.
+ */
+export function checkAuditRecord(r) {
+    try {
+        if (!r || typeof r !== "object" || r.format !== "gpyo-audit/v1" || Object.keys(r).sort().join() !== "ballot,choices,election,format,opening")
+            return false;
+        if (typeof r.ballot !== "string" || !Array.isArray(r.choices) || !Array.isArray(r.opening) || !r.opening.every((row) => Array.isArray(row)))
+            return false;
+        return auditBallot(r.election, r.ballot, r.choices, r.opening);
+    }
+    catch {
+        return false;
+    }
+}
 /** [투표함] 투표권 서명 확인 */
 export function checkToken(e, token, signature) {
     try {
