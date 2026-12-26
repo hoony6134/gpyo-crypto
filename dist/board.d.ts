@@ -72,6 +72,18 @@ export declare const chainNext: (prev: string, token: string, revision: number, 
  */
 export declare function issuerKey(e: ElectionJson): IssuerPublic;
 export declare const newToken: () => string;
+/**
+ * 표준형 C(x): 공백 없는 JSON, 객체의 항목은 이름순. 같은 값이면 어느 구현에서나 같은 문자열이 나온다.
+ * 정수가 아닌 수, 짝 없는 대리 문자가 든 문자열, ASCII 영숫자·밑줄이 아닌 항목 이름은 거부한다. 값이 undefined 인 항목은 적지 않는다.
+ */
+export declare function canonicalJson(v: unknown): string;
+/**
+ * 선거 지문 F = SHA-256("gpyo/election|" + C(선거 설정)). 설정의 모든 것(id, 제목, 문항과 선택지의 이름·순서, 개표 규칙, 재투표 여부, 발급 키, 위원 키)을 덮는다.
+ * v1 에서는 증명·체인에 들어가지 않는다: 공고된 값과 **견줄 때만** 뜻이 있다 (서버가 준 설정에서 계산한 값끼리 견주면 아무것도 견주지 않는 것과 같다).
+ */
+export declare const electionFingerprint: (e: ElectionJson) => string;
+/** 발급 키 지문 = SHA-256("gpyo/issuer|<n>|<e>"). 키가 4절의 조건에 맞지 않으면 예외. */
+export declare function issuerKeyFingerprint(e: ElectionJson): string;
 /** [개표 위원의 기기] 키 쌍을 만든다. x 는 기기 밖으로 내보내지 않는다. */
 export declare function trusteeKeygen(electionId: string, index: number): {
     x: string;
@@ -153,6 +165,24 @@ export type UnsafeNoHeadCheck = {
     unsafeSkipHeadCheck: true;
 };
 export declare function boardHead(doc: BoardJson): BoardHead;
+/**
+ * 검증 코드(또는 투표권 토큰)가 게시판에서 어떤 상태인지: 집계됨(counted) / 같은 투표권의 뒤 기록으로 대체됨(superseded) / 없음(missing).
+ * index 는 그 기록의 번호, by 는 대체한 기록의 번호. 검증은 하지 않는다 (먼저 verifyBoard 나 countedBallots 로 기록을 확인한 뒤에 쓴다).
+ * 내가 다시 투표하지 않았는데 superseded 라면 누군가 내 투표권으로 표를 덮어쓴 것이다.
+ */
+export type ReceiptStatus = {
+    status: "counted";
+    index: number;
+    revision: number;
+} | {
+    status: "superseded";
+    index: number;
+    revision: number;
+    by: number;
+} | {
+    status: "missing";
+};
+export declare function receiptStatus(entries: Pick<EntryJson, "token" | "revision" | "receipt">[], receiptOrToken: string): ReceiptStatus;
 /**
  * [개표 위원의 기기] 합친 암호문에 대한 자기 몫의 부분 복호화. 결과는 [문항][칸]. 게시판 전체를 먼저 검증한다.
  * secret: 전원 방식에서는 trusteeKeygen 의 x, 문턱 방식에서는 키 생성 의식에 쓴 32바이트 비밀 (복호화 몫은 기록에서 다시 계산한다).

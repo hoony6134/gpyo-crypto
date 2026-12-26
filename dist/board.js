@@ -31,6 +31,61 @@ export function issuerKey(e) {
     return pk;
 }
 export const newToken = () => hex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+// ── 선거 지문 (PROTOCOL.md 5.1절) ──
+const wellFormed = (s) => {
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+            const d = s.charCodeAt(i + 1);
+            if (!(d >= 0xdc00 && d <= 0xdfff))
+                return false;
+            i++;
+        }
+        else if (c >= 0xdc00 && c <= 0xdfff)
+            return false;
+    }
+    return true;
+};
+const NAME = /^[A-Za-z0-9_]+$/;
+/**
+ * 표준형 C(x): 공백 없는 JSON, 객체의 항목은 이름순. 같은 값이면 어느 구현에서나 같은 문자열이 나온다.
+ * 정수가 아닌 수, 짝 없는 대리 문자가 든 문자열, ASCII 영숫자·밑줄이 아닌 항목 이름은 거부한다. 값이 undefined 인 항목은 적지 않는다.
+ */
+export function canonicalJson(v) {
+    if (v === null)
+        return "null";
+    if (typeof v === "boolean")
+        return v ? "true" : "false";
+    if (typeof v === "number") {
+        if (!Number.isSafeInteger(v))
+            throw new Error("표준형: 정수가 아닌 수");
+        return String(v === 0 ? 0 : v);
+    }
+    if (typeof v === "string") {
+        if (!wellFormed(v))
+            throw new Error("표준형: 올바른 유니코드가 아닌 문자열");
+        return JSON.stringify(v);
+    }
+    if (Array.isArray(v))
+        return "[" + v.map(canonicalJson).join(",") + "]";
+    if (typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
+        const o = v, keys = Object.keys(o).filter((k) => o[k] !== undefined).sort();
+        if (!keys.every((k) => NAME.test(k)))
+            throw new Error("표준형: 항목 이름");
+        return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(o[k])).join(",") + "}";
+    }
+    throw new Error("표준형: 쓸 수 없는 값");
+}
+/**
+ * 선거 지문 F = SHA-256("gpyo/election|" + C(선거 설정)). 설정의 모든 것(id, 제목, 문항과 선택지의 이름·순서, 개표 규칙, 재투표 여부, 발급 키, 위원 키)을 덮는다.
+ * v1 에서는 증명·체인에 들어가지 않는다: 공고된 값과 **견줄 때만** 뜻이 있다 (서버가 준 설정에서 계산한 값끼리 견주면 아무것도 견주지 않는 것과 같다).
+ */
+export const electionFingerprint = (e) => hex(sha256(te.encode("gpyo/election|" + canonicalJson(e))));
+/** 발급 키 지문 = SHA-256("gpyo/issuer|<n>|<e>"). 키가 4절의 조건에 맞지 않으면 예외. */
+export function issuerKeyFingerprint(e) {
+    issuerKey(e);
+    return hex(sha256(te.encode(`gpyo/issuer|${e.issuerKey.n}|${e.issuerKey.e}`)));
+}
 // ── 개표 위원 ──
 /** [개표 위원의 기기] 키 쌍을 만든다. x 는 기기 밖으로 내보내지 않는다. */
 export function trusteeKeygen(electionId, index) {
@@ -251,6 +306,21 @@ const HEAD = /^[0-9a-f]{64}$/;
 export function boardHead(doc) {
     const n = doc.entries.length;
     return { entries: n, head: n ? doc.entries[n - 1].chainHash : genesisOf(doc.election) };
+}
+export function receiptStatus(entries, receiptOrToken) {
+    const last = new Map(); // 토큰 → 마지막 기록의 번호
+    entries.forEach((en, i) => last.set(en.token, i));
+    let found = { status: "missing" };
+    entries.forEach((en, i) => {
+        if (en.receipt !== receiptOrToken && en.token !== receiptOrToken)
+            return;
+        const by = last.get(en.token);
+        if (by === i)
+            found = { status: "counted", index: i, revision: en.revision };
+        else if (found.status !== "counted")
+            found = { status: "superseded", index: i, revision: en.revision, by };
+    });
+    return found;
 }
 /**
  * [개표 위원의 기기] 합친 암호문에 대한 자기 몫의 부분 복호화. 결과는 [문항][칸]. 게시판 전체를 먼저 검증한다.

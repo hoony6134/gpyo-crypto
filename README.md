@@ -21,6 +21,23 @@ checkBallot(election, electionKey(election).h, token, ballot);           // 투�
 const counts = verifyBoard(board);                                        // 누구나
 ```
 
+### 공고할 값과 내 표 확인
+
+게시판 검증은 기록이 서로 맞는지만 봅니다. 선택지 이름의 순서, 개표 규칙, 발급 키는 증명에 묶여 있지 않고 체인은 누구든 다시 계산할 수 있으므로, 아래 값을 **서비스와 다른 경로로 공고**하고 화면과 검증기에서 견줘야 합니다(PROTOCOL.md 5.1절).
+
+```ts
+import { electionFingerprint, electionPublicKey, issuerKeyFingerprint, boardHead, receiptStatus } from "gpyo-crypto";
+
+electionFingerprint(election);   // 선거 지문: 설정 전체(문항·선택지의 이름과 순서, 규칙, 발급 키, 위원 키)의 해시. 항목 순서와 무관
+electionPublicKey(election);     // 선거 공개키
+issuerKeyFingerprint(election);  // 발급 키 지문
+boardHead(board);                // 마감 머리 { entries, head }: 공고하는 쪽이 만든다
+
+receiptStatus(board.entries, receipt); // { status: "counted" | "superseded" | "missing", index, revision, by }
+```
+
+`receiptStatus` 가 `superseded` 인데 유권자가 다시 투표한 적이 없다면 누군가 그 투표권으로 표를 덮어쓴 것입니다. 서버가 준 설정에서 계산한 지문을 서버가 준 지문과 견주는 것은 아무것도 견주지 않는 것과 같습니다.
+
 ### 순위 선택 문항
 
 문항 설정에 `type: "ranked"` 를 적습니다. 후보 k명에 2순위까지면 표의 칸은 k²개입니다(조합의 순서는 PROTOCOL.md 3.1절).
@@ -138,6 +155,7 @@ const tally = { trustees, decryptions, counts };
 | 모의 선거 전체와 게시판 변조 시험 | `npm test` (`test/board.test.ts`) |
 | 순위 선택: 부정 표·문맥 옮기기·결과 조작, 탈락·이양을 표 한 장씩 센 결과와 대조 | `npm test` (`test/ranked.test.ts`) |
 | 순위 선택이 생기기 전의 기록이 그대로 검증되는지 | `npm test` (`test/vectors/board-choice.json`) |
+| 선거 지문: 표준형과 해시의 사례(파이썬 검증기와 같은 파일), 설정을 바꾸면 달라지는지, 검증 코드의 상태 | `npm test` (`test/fingerprint.test.ts`, `test/vectors/fingerprints.json`) |
 | 문턱 방식: 위수 11인 군에서 모든 다항식·모든 부분집합 전수 검사(t명 이상이면 복호화, t−1명의 몫은 비밀과 무관, 커밋 검사는 맞는 몫만 통과) | `npm test` (`test/exhaustive.test.ts`) |
 | 문턱 방식: 키 생성 의식, 틀린 몫·거짓 불만의 판정, 명단 바꿔치기, 문턱 복호화, 문맥 묶기, 게시판 변조 | `npm test` (`test/threshold.test.ts`) |
 | 문턱 방식: 위원 쪽 계산을 파이썬으로 따로 구현해 바이트까지 대조 | `test/vectors/dkg.json` (`npm run export-threshold -- board-threshold.json dkg.json` 으로 다시 만듦. gpyo-verify가 옆에 있으면 `npm test` 가 새 의식으로도 돌려 봄) |
