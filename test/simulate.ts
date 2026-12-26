@@ -1,6 +1,6 @@
 // 선거 한 번을 처음부터 끝까지 흉내 낸다 (발급 서비스·유권자·투표함·개표 위원의 역할을 차례로 수행).
 import { blind, blindSign, finalize, generateIssuerKey } from "../src/token.ts";
-import { assembleTally, castVote, chainNext, choiceCell, contestShape, genesisOf, issuerKey, newToken, tokenMessage, trusteeDecrypt, trusteeKeygen,
+import { assembleTally, boardHead, castVote, chainNext, choiceCell, contestShape, genesisOf, issuerKey, newToken, tokenMessage, trusteeDecrypt, trusteeKeygen,
   type BoardJson, type Choice, type ContestJson, type ElectionJson } from "../src/board.ts";
 import { dkgAccept, dkgNew, dkgNewSecret, dkgStep, type KeygenJson } from "../src/dkg.ts";
 
@@ -71,6 +71,7 @@ export async function simulate(o: { voters: number; contests: ContestSpec[]; rev
     final.push(choices);
   }
   const who = th ? th.decryptors ?? Array.from({ length: th.t }, (_, i) => i) : [];
-  doc.tally = dkg ? assembleTally(doc, who.map((i) => trusteeDecrypt(doc, i, dkg.secrets[i])), who) : assembleTally(doc, keys.map((k, i) => trusteeDecrypt(doc, i, k.x)));
+  const head = boardHead(doc); // 모의 실험에서는 게시판을 만든 쪽이 곧 공고하는 쪽이다
+  doc.tally = dkg ? assembleTally(doc, who.map((i) => trusteeDecrypt(doc, i, dkg.secrets[i], head)), who) : assembleTally(doc, keys.map((k, i) => trusteeDecrypt(doc, i, k.x, head)));
   return { doc, truth, final, keys, secrets: dkg?.secrets ?? [] };
 }

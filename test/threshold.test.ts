@@ -248,8 +248,8 @@ test("항목 순서: 기록의 JSON 객체 항목 순서가 바뀌어 돌아와�
     const doc2 = reorder(doc, flip);
     assert.deepEqual(verifyBoard(doc2), doc.tally!.counts);
     assert.equal(keyTag(doc2.election), keyTag(e));
-    const d2 = trusteeDecrypt(doc2, 2, secrets[2]);
-    assert.deepEqual(ds(d2), ds(trusteeDecrypt(doc, 2, secrets[2]))); // 증명은 매번 새 난수를 쓰므로 조각만 견준다
+    const d2 = trusteeDecrypt(doc2, 2, secrets[2], boardHead(doc));
+    assert.deepEqual(ds(d2), ds(trusteeDecrypt(doc, 2, secrets[2], boardHead(doc2)))); // 증명은 매번 새 난수를 쓰므로 조각만 견준다
     checkPartial(e, aggregateBoard(doc), 2, d2);
   }
   // 진행 중인 기록과 중단된 기록에서도: 다음에 올릴 기록이 같고, 같은 불만을 다시 올려도 하나만 남는다
@@ -315,7 +315,8 @@ test("선거 전체(문턱): 5명 가운데 3명. 단일 선택과 순위 선택
   const { doc, truth, secrets } = await board();
   assert.deepEqual(verifyBoard(doc), truth);
   assert.deepEqual(doc.tally!.trustees, [0, 2, 4]);
-  const parts = secrets.map((s, i) => trusteeDecrypt(doc, i, s));
+  const head = boardHead(doc);
+  const parts = secrets.map((s, i) => trusteeDecrypt(doc, i, s, head));
   const { agg, counted } = aggregateTrusted(doc.election, doc.entries);
   const dec = (who: number[]) => agg.map((row, k) => row.map((_, o) => who.map((j) => parts[j][k][o])));
   for (const who of [...subsets(5, 3), ...subsets(5, 4), ...subsets(5, 5)]) assert.deepEqual(tallyFromAggregate(doc.election, agg, dec(who), counted, who), truth, `위원 ${who}`);
@@ -328,8 +329,8 @@ test("선거 전체(문턱): 5명 가운데 3명. 단일 선택과 순위 선택
   // 2명 이하로는 안 된다. 틀린 비밀·남의 자리로는 조각을 만들 수도 없다
   for (const who of [...subsets(5, 2), ...subsets(5, 1), []]) assert.throws(() => tallyFromAggregate(doc.election, agg, dec(who), counted, who), /위원 수 부족/, `위원 ${who}`);
   assert.throws(() => assembleTally(doc, [parts[0], parts[1]], [0, 1]), /위원 수 부족/);
-  assert.throws(() => trusteeDecrypt(doc, 1, secrets[0]), /내 것이 아닙니다/);
-  assert.throws(() => trusteeDecrypt(doc, 0, dkgNewSecret()), /내 것이 아닙니다/);
+  assert.throws(() => trusteeDecrypt(doc, 1, secrets[0], head), /내 것이 아닙니다/);
+  assert.throws(() => trusteeDecrypt(doc, 0, dkgNewSecret(), head), /내 것이 아닙니다/);
 });
 
 test("선거 전체(문턱): t = n (3명 가운데 3명) 과 1명 가운데 1명도 된다", async () => {
@@ -342,7 +343,7 @@ test("선거 전체(문턱): t = n (3명 가운데 3명) 과 1명 가운데 1명
 
 test("게시판 변조(문턱): 위원 목록·조각·키 생성 기록·방식을 바꾸면 모두 거부", async () => {
   const { doc, secrets } = await board(), e = doc.election;
-  const parts = secrets.map((s, i) => trusteeDecrypt(doc, i, s));
+  const parts = secrets.map((s, i) => trusteeDecrypt(doc, i, s, boardHead(doc)));
   const withTally = (who: number[], per = who.map((j) => parts[j])): BoardJson =>
     ({ ...doc, tally: { trustees: who, counts: doc.tally!.counts, decryptions: e.contests.map((_, k) => parts[0][k].map((_, o) => per.map((p) => p[k][o]))) } });
   const cases: [string, RegExp, () => BoardJson][] = [
@@ -404,7 +405,8 @@ test("문맥 묶기(문턱): 표·복호화 조각·체인이 키 생성 의식�
 test("투표함용 빠른 경로(문턱): 조각을 하나씩 확인하고, t 명이 모이면 합계를 낸다", async () => {
   const { doc, truth, secrets } = await board(), e = doc.election;
   const { agg, counted } = aggregateTrusted(e, doc.entries);
-  const s1 = trusteeDecrypt(doc, 1, secrets[1]), s3 = trusteeDecrypt(doc, 3, secrets[3]), s4 = trusteeDecrypt(doc, 4, secrets[4]);
+  const head = boardHead(doc);
+  const s1 = trusteeDecrypt(doc, 1, secrets[1], head), s3 = trusteeDecrypt(doc, 3, secrets[3], head), s4 = trusteeDecrypt(doc, 4, secrets[4], head);
   checkPartial(e, agg, 1, s1);
   assert.throws(() => checkPartial(e, agg, 2, s1), /복호화 증명/);
   const dec = (per: typeof s1[]) => agg.map((row, k) => row.map((_, o) => per.map((p) => p[k][o])));
@@ -418,12 +420,18 @@ test("투표함용 빠른 경로(문턱): 조각을 하나씩 확인하고, t �
 test("공고된 게시판 머리: 위원은 기록 수와 마지막 체인 해시가 공고와 다른 게시판을 복호화하지 않는다", async () => {
   const { doc, secrets } = await board(), head = boardHead(doc), n = doc.entries.length;
   assert.deepEqual(head, { entries: n, head: doc.entries[n - 1].chainHash });
-  const plain = trusteeDecrypt(doc, 0, secrets[0]);
-  assert.deepEqual(ds(trusteeDecrypt(doc, 0, secrets[0], head)), ds(plain)); // 맞는 머리를 주면 결과는 같다 (증명의 난수만 다르다)
-  assert.deepEqual(ds(partialDecrypt(doc, 0, secrets[0], head)), ds(plain));
-  // 투표함이 마지막 표를 뺀 게시판을 준다: 그 자체로는 흠 없는 게시판이라 머리를 견주지 않으면 복호화해 준다
+  const plain = trusteeDecrypt(doc, 0, secrets[0], head);
+  assert.deepEqual(ds(partialDecrypt(doc, 0, secrets[0], head)), ds(plain)); // 같은 함수다 (증명의 난수만 다르다)
+  // 머리 없이는 복호화하지 않는다. 형식에 맞지 않는 머리도 마찬가지다
+  const loose = trusteeDecrypt as (...a: unknown[]) => unknown;
+  for (const bad of [undefined, null, "head", 7]) assert.throws(() => loose(doc, 0, secrets[0], bad), /공고된 게시판 머리\(\{ entries, head \}\)가 없습니다/);
+  for (const bad of [{}, { entries: n }, { head: head.head }, { entries: -1, head: head.head }, { entries: n, head: head.head.toUpperCase() }, { entries: n, head: head.head.slice(2) },
+    { unsafeSkipHeadCheck: false }, { unsafeSkipHeadCheck: "true" }, { ...head, unsafeSkipHeadCheck: true }]) assert.throws(() => loose(doc, 0, secrets[0], bad), /형식/, JSON.stringify(bad));
+  // 투표함이 마지막 표를 뺀 게시판을 준다: 그 자체로는 흠 없는 게시판이라 머리를 견주지 않으면 복호화해 준다.
+  // 그래서 건너뛰기는 { unsafeSkipHeadCheck: true } 를 적어야만 된다 (시험·모의 실험용)
   const cut: BoardJson = { ...doc, entries: doc.entries.slice(0, n - 1), tally: null };
-  assert.notDeepEqual(ds(trusteeDecrypt(cut, 0, secrets[0])), ds(plain));
+  assert.notDeepEqual(ds(trusteeDecrypt(cut, 0, secrets[0], { unsafeSkipHeadCheck: true })), ds(plain));
+  assert.throws(() => loose(cut, 0, secrets[0]), /없습니다/);
   assert.throws(() => trusteeDecrypt(cut, 0, secrets[0], head), /기록 수\(\d+\)가 공고된 수\(\d+\)와 다릅니다/);
   // 수는 같고 내용이 다른 게시판 (마지막 표를 뺀 것의 머리를 공고했다고 하자)
   assert.throws(() => trusteeDecrypt(cut, 0, secrets[0], { entries: n - 1, head: head.head }), /마지막 체인 해시가 공고된 값과 다릅니다/);
@@ -433,11 +441,23 @@ test("공고된 게시판 머리: 위원은 기록 수와 마지막 체인 해�
   const forged = clone(cut); forged.entries.push({ ...doc.entries[n - 2], chainHash: head.head });
   assert.throws(() => trusteeDecrypt(forged, 0, secrets[0], head), /기록 \d+/);
   assert.throws(() => trusteeDecrypt(doc, 0, secrets[0], { entries: "9" as never, head: head.head }), /형식/);
-  // 빈 게시판의 머리는 체인의 시작값이고, 전원 방식에서도 같은 인자를 쓸 수 있다
+  // 빈 게시판의 머리는 체인의 시작값이다
   assert.deepEqual(boardHead({ ...doc, entries: [] }), { entries: 0, head: genesisOf(doc.election) });
-  const all = await simulate({ voters: 3, contests: [2], revote: false, trustees: 2 });
-  assert.deepEqual(ds(trusteeDecrypt(all.doc, 0, all.keys[0].x, boardHead(all.doc))), ds(trusteeDecrypt(all.doc, 0, all.keys[0].x)));
-  assert.throws(() => trusteeDecrypt(all.doc, 0, all.keys[0].x, { entries: 2, head: boardHead(all.doc).head }), /기록 수/);
+});
+
+test("공고된 게시판 머리(전원 방식): 같은 확인을 하고, 표 한 장만 남긴 게시판의 '합계'를 복호화해 주지 않는다", async () => {
+  const all = await simulate({ voters: 3, contests: [2], revote: false, trustees: 2 }), head = boardHead(all.doc);
+  const loose = trusteeDecrypt as (...a: unknown[]) => unknown;
+  const full = trusteeDecrypt(all.doc, 0, all.keys[0].x, head);
+  assert.deepEqual(ds(full), ds(trusteeDecrypt(all.doc, 0, all.keys[0].x, { unsafeSkipHeadCheck: true })));
+  assert.throws(() => loose(all.doc, 0, all.keys[0].x), /없습니다/);
+  assert.throws(() => trusteeDecrypt(all.doc, 0, all.keys[0].x, { entries: 2, head: head.head }), /기록 수/);
+  // 복호화 오라클: 첫 표만 남긴 게시판은 흠이 없고, 그 "합계"는 그 유권자의 표다. 위원 전원이 머리를 견주면 한 조각도 나오지 않는다
+  const one: BoardJson = { ...all.doc, entries: all.doc.entries.slice(0, 1), tally: null };
+  all.keys.forEach((k, i) => assert.throws(() => trusteeDecrypt(one, i, k.x, head), /기록 수\(1\)가 공고된 수\(3\)와 다릅니다/));
+  // 내 자리의 공개키가 내 비밀과 맞지 않는 게시판(위원 키를 바꿔 적은 게시판)도 복호화하지 않는다
+  assert.throws(() => trusteeDecrypt(all.doc, 1, all.keys[0].x, head), /위원 1 자리의 공개키는 이 비밀로 만든 것이 아닙니다/);
+  assert.throws(() => trusteeDecrypt(all.doc, 2, all.keys[0].x, head), /위원 번호/);
 });
 
 test("전원 방식은 그대로다: 문턱 방식의 개표 기록 모양(위원 목록)을 붙이면 거부하고, 키 꼬리표는 비어 있다", async () => {
